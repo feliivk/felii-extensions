@@ -3,7 +3,7 @@ import { ContentRating, ExtensionInfo, SourceIntents } from "@paperback/types";
 export default {
     name: "ManhwaWeb",
     description: "Lectura directa desde ManhwaWeb con API rápida",
-    version: "1.1.4",
+    version: "1.2.0",
     icon: "icon.png",
     language: "es",
     contentRating: ContentRating.MATURE,

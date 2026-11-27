@@ -92,6 +92,8 @@ interface ListItem {
 
 interface NuevosResponse {
     utimos_mangas_creados?: ListItem[];
+    // Nov 2026: las obras nuevas +18 vienen aparte
+    utimos_mangas_creados_18?: ListItem[];
     top?: { manhwas_esp?: ListItem[] };
     manhwas?: { manhwas_esp?: ListItem[] };
 }
@@ -130,7 +132,7 @@ class ManhwaWebSettingsForm extends Form {
                 {
                     id: "contenido",
                     footer:
-                        "Aplica a la búsqueda y a Nuevas Obras. Las secciones Lo más leído y " +
+                        "Aplica a la búsqueda y a Nuevas Obras (y muestra Nuevas Obras +18). Las secciones Lo más leído y " +
                         "Nuevos Capítulos no incluyen el dato +18 en la API y no se filtran.",
                 },
                 [
@@ -362,10 +364,17 @@ export class ManhwaWebExtension implements ManhwaWebImplementation {
     }
 
     async getChapterDetails(chapter: Chapter): Promise<ChapterDetails> {
-        const data = await this.fetchJson<{ chapter?: { img?: string[] } }>(
-            `${API_URL}/chapters/see/${chapter.chapterId}`,
-        );
-        const raw = Array.isArray(data.chapter?.img) ? data.chapter!.img! : [];
+        // El lector usa /chapters/see_new (img en la raíz); el antiguo /chapters/see
+        // (img dentro de chapter) da 404 en los capítulos nuevos y queda de respaldo.
+        type ReaderResponse = { img?: string[]; chapter?: { img?: string[] } | number };
+        let data: ReaderResponse;
+        try {
+            data = await this.fetchJson<ReaderResponse>(`${API_URL}/chapters/see_new/${chapter.chapterId}`);
+        } catch {
+            data = await this.fetchJson<ReaderResponse>(`${API_URL}/chapters/see/${chapter.chapterId}`);
+        }
+        const legacy = typeof data.chapter === "object" ? data.chapter?.img : undefined;
+        const raw = Array.isArray(data.img) ? data.img : Array.isArray(legacy) ? legacy : [];
         // Solo URLs https: descarta cualquier esquema raro que traiga la API
         const pages = raw.filter((p) => typeof p === "string" && p.startsWith("https://"));
 
@@ -394,11 +403,17 @@ export class ManhwaWebExtension implements ManhwaWebImplementation {
     // ---- discover ----
 
     async getDiscoverSections(): Promise<DiscoverSection[]> {
-        return [
+        const sections: DiscoverSection[] = [
             { id: "new_works", title: "Nuevas Obras", type: DiscoverSectionType.simpleCarousel },
+        ];
+        if (getShowNsfw()) {
+            sections.push({ id: "new_works_18", title: "Nuevas Obras +18", type: DiscoverSectionType.simpleCarousel });
+        }
+        sections.push(
             { id: "popular", title: "Lo más leído", type: DiscoverSectionType.featured },
             { id: "latest_updates", title: "Nuevos Capítulos", type: DiscoverSectionType.simpleCarousel },
-        ];
+        );
+        return sections;
     }
 
     async getDiscoverSectionItems(
@@ -417,10 +432,13 @@ export class ManhwaWebExtension implements ManhwaWebImplementation {
 
         const data = await this.fetchJson<NuevosResponse>(`${API_URL}/manhwa/nuevos`);
 
-        if (section.id === "new_works") {
-            // Única sección de /nuevos cuyos items traen _erotico → filtrable
+        if (section.id === "new_works" || section.id === "new_works_18") {
+            // Únicas secciones de /nuevos cuyos items traen _erotico → filtrables.
+            // El sitio separa ahora las obras +18 en utimos_mangas_creados_18.
             const showNsfw = getShowNsfw();
-            items = (data.utimos_mangas_creados ?? [])
+            const list =
+                section.id === "new_works" ? data.utimos_mangas_creados : showNsfw ? data.utimos_mangas_creados_18 : [];
+            items = (list ?? [])
                 .filter((item) => showNsfw || item._erotico !== "si")
                 .map((item) => this.discoverItemFromItem(item, this.getIdFromItem(item), featured));
         } else if (section.id === "popular") {

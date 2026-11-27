@@ -118,7 +118,10 @@ export class AsuraScansExtension implements AsuraScansImplementation {
     }
 
     private stripHtml(text: string): string {
-        return this.decodeEntities(text).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+        const stripped = this.decodeEntities(text).replace(/<[^>]+>/g, " ");
+        // El sitio a veces escapa dos veces ("&amp;amp;"): segunda pasada tras quitar
+        // etiquetas, para que un "&lt;Título&gt;" literal no se tome por etiqueta.
+        return this.decodeEntities(stripped).replace(/\s+/g, " ").trim();
     }
 
     private toSafeId(id: string): string {
@@ -318,6 +321,15 @@ export class AsuraScansExtension implements AsuraScansImplementation {
                 // Cortar al cerrar el array (heurística: el primer no-página rompe el patrón contiguo)
                 if (seg.slice(m.index + m[0].length, m.index + m[0].length + 4).startsWith("]]")) break;
             }
+        }
+
+        if (pages.length === 0 && /"isLocked":\[0,true\]/.test(data)) {
+            const unlock = /"unlockTime":(?:\[0,)?"([^"]+)"/.exec(data)?.[1];
+            throw new Error(
+                unlock
+                    ? `This chapter is premium or locked until ${unlock}`
+                    : "This chapter is premium or locked",
+            );
         }
 
         return { id: chapter.chapterId, mangaId: chapter.sourceManga.mangaId, pages };

@@ -184,24 +184,69 @@ export class ZonaTMOExtension implements ZonaTMOImplementation {
         const html = await this.getSeriesHTML(mangaId);
         const $ = cheerio.load(html);
 
-        const titleEl = $("h1.element-title").first();
+        // Nov 2026: la ficha se rediseñó (cabecera .zt-hd__*); se conservan los
+        // selectores antiguos (element-title, book-thumbnail...) como respaldo.
+        const titleEl = $("h1.zt-hd__title, h1.element-title").first();
+        const ogTitle = ($('meta[property="og:title"]').attr("content") || "")
+            .replace(/^Ver\s+/i, "")
+            .replace(/\s+Online Gratis\s*\|.*$/i, "")
+            .trim();
         const title =
             titleEl.contents().filter((_i, el) => el.type === "text").text().trim() ||
             titleEl.text().trim() ||
+            ogTitle ||
             mangaId;
 
-        const image = $("img.book-thumbnail").attr("src") || FALLBACK_COVER;
-        const synopsis = $("p.element-description").text().trim() || "Sin descripción disponible.";
-        const status = this.mapStatus($("span.book-status").text());
+        const altTitles = $(".zt-hd__alts li")
+            .map((_i, el) => $(el).text().trim())
+            .get()
+            .filter(Boolean);
+        if (altTitles.length === 0) {
+            const alt = $(".zt-hd__alt").first().text().trim();
+            if (alt) altTitles.push(alt);
+        }
+
+        const imageCandidates = [
+            $(".zt-hd__cover img").first().attr("src"),
+            $("img.book-thumbnail").attr("src"),
+            $('meta[property="og:image"]').attr("content"),
+        ];
+        const image = imageCandidates.find((u) => typeof u === "string" && u.startsWith("https://")) || FALLBACK_COVER;
+
+        const rawSynopsis = ($(".zt-hd__syn").first().text() || $("p.element-description").text()).trim();
+        const synopsis = /[\p{L}\p{N}]/u.test(rawSynopsis) ? rawSynopsis : "Sin descripción disponible.";
+
+        // Estado: el modificador de clase (--publishing/--ended/...) es más estable que el texto
+        const stateEl = $("[class*='zt-hd__state--']").first();
+        const stateClass = stateEl.attr("class") || "";
+        const status = stateClass.includes("--ended")
+            ? "Completed"
+            : stateClass.includes("--hiatus")
+              ? "Hiatus"
+              : stateClass.includes("--cancelled")
+                ? "Cancelled"
+                : this.mapStatus(stateEl.text() || $("span.book-status").text());
 
         // Autor: enlace con filter_by=author
         const author = $('a[href*="filter_by=author"]').first().text().trim() || undefined;
 
-        // Géneros: badges (enlaces a genders[])
+        // Géneros: enlaces /tag/<slug> (antes badges a genders[])
         const tags: Tag[] = [];
-        $("h6 a.badge.badge-primary").each((_i, el) => {
+        const seenTags = new Set<string>();
+        $("a.zt-hd__genre, h6 a.badge.badge-primary").each((_i, el) => {
             const label = $(el).text().trim();
-            if (label) tags.push({ id: label.toLowerCase().replace(/\s+/g, "-"), title: label });
+            if (!label) return;
+            const slug = ($(el).attr("href") || "").match(/\/tag\/([a-z0-9-]+)/i)?.[1];
+            const id =
+                slug ||
+                label
+                    .normalize("NFD")
+                    .replace(/[̀-ͯ]/g, "")
+                    .toLowerCase()
+                    .replace(/[^a-z0-9]+/g, "-");
+            if (seenTags.has(id)) return;
+            seenTags.add(id);
+            tags.push({ id, title: label });
         });
         // Tipo (manga/manhwa/...) desde el propio ID
         const type = mangaId.match(/^([a-z_]+)\//)?.[1];
@@ -214,7 +259,7 @@ export class ZonaTMOExtension implements ZonaTMOImplementation {
             mangaId,
             mangaInfo: {
                 primaryTitle: title,
-                secondaryTitles: [],
+                secondaryTitles: altTitles,
                 thumbnailUrl: image,
                 synopsis,
                 contentRating: ContentRating.MATURE,

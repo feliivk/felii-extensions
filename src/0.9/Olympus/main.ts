@@ -23,10 +23,11 @@ import {
     TagSection,
 } from "@paperback/types";
 
-// URLs base — frontend Nuxt + backend Laravel (panel)
+// URLs base — frontend Nuxt con su API en el mismo origen.
+// Nov 2026: panel.olympusxyz.com dejó de existir (NXDOMAIN); los capítulos
+// se sirven ahora desde /api/series/<slug>/chapters del propio sitio.
 const WEB_URL = "https://olympusxyz.com";
 const API_URL = `${WEB_URL}/api`;
-const PANEL_API = "https://panel.olympusxyz.com/api";
 const FALLBACK_COVER = "https://placehold.co/400x600.png?text=No+Cover";
 
 // Caché del catálogo completo (/api/series/list, ~850 items) para búsqueda client-side
@@ -74,6 +75,10 @@ export class OlympusExtension implements OlympusImplementation {
     });
 
     private listCache: { data: any[]; expiry: number } | undefined;
+    // slug de serie → (id de capítulo → número/"name"). Nov 2026: el lector
+    // (/api/capitulo/<slug>/<n>) se direcciona por número, no por id; el chapterId
+    // sigue siendo el id numérico para no perder el progreso de lectura guardado.
+    private chapterNames = new Map<string, Map<string, string>>();
 
     async initialise(): Promise<void> {
         this.requestManager.registerInterceptor();
@@ -164,42 +169,64 @@ export class OlympusExtension implements OlympusImplementation {
 
     // ---- chapters ----
 
-    async getChapters(sourceManga: SourceManga): Promise<Chapter[]> {
-        const chapters: Chapter[] = [];
-        const seen = new Set<string>();
+    // Lista cruda de capítulos de la API (paginada, 40 por página); rellena chapterNames.
+    private async fetchChapterList(mangaId: string): Promise<any[]> {
+        const list: any[] = [];
+        const names = new Map<string, string>();
         let page = 1;
         let lastPage = 1;
 
         do {
             const json = await this.fetchJson<any>(
-                `${PANEL_API}/series/${sourceManga.mangaId}/chapters?page=${page}&direction=desc`,
+                `${API_URL}/series/${mangaId}/chapters?page=${page}&direction=desc&type=comic`,
             );
             lastPage = Math.min(json?.meta?.last_page ?? 1, MAX_CHAPTER_PAGES);
-
             for (const ch of json?.data ?? []) {
-                const chapterId = String(ch?.id ?? "");
-                if (!chapterId || seen.has(chapterId)) continue;
-                seen.add(chapterId);
-
-                chapters.push({
-                    chapterId,
-                    sourceManga,
-                    title: ch?.title ? String(ch.title).trim() : undefined,
-                    chapNum: parseFloat(String(ch?.name)) || 0,
-                    publishDate: ch?.published_at ? new Date(ch.published_at) : undefined,
-                    langCode: "es",
-                });
+                list.push(ch);
+                if (ch?.id != null && ch?.name != null) names.set(String(ch.id), String(ch.name));
             }
             page++;
         } while (page <= lastPage);
+
+        this.chapterNames.set(mangaId, names);
+        return list;
+    }
+
+    async getChapters(sourceManga: SourceManga): Promise<Chapter[]> {
+        const chapters: Chapter[] = [];
+        const seen = new Set<string>();
+
+        for (const ch of await this.fetchChapterList(sourceManga.mangaId)) {
+            const chapterId = String(ch?.id ?? "");
+            if (!chapterId || seen.has(chapterId)) continue;
+            seen.add(chapterId);
+
+            chapters.push({
+                chapterId,
+                sourceManga,
+                title: ch?.title ? String(ch.title).trim() : undefined,
+                chapNum: parseFloat(String(ch?.name)) || 0,
+                publishDate: ch?.published_at ? new Date(ch.published_at) : undefined,
+                langCode: "es",
+            });
+        }
 
         chapters.sort((a, b) => b.chapNum - a.chapNum);
         return chapters;
     }
 
     async getChapterDetails(chapter: Chapter): Promise<ChapterDetails> {
+        const mangaId = chapter.sourceManga.mangaId;
+        let name = this.chapterNames.get(mangaId)?.get(chapter.chapterId);
+        if (name === undefined) {
+            // Capítulo abierto desde la biblioteca sin listar antes en esta sesión
+            await this.fetchChapterList(mangaId);
+            name = this.chapterNames.get(mangaId)?.get(chapter.chapterId);
+        }
+        if (name === undefined) throw new Error("Este capítulo ya no está disponible en Olympus");
+
         const json = await this.fetchJson<any>(
-            `${API_URL}/capitulo/${chapter.sourceManga.mangaId}/${chapter.chapterId}`,
+            `${API_URL}/capitulo/${mangaId}/${encodeURIComponent(name)}?type=comic`,
         );
         const raw: string[] = json?.chapter?.pages ?? json?.data?.chapter?.pages ?? [];
         // Los nombres de archivo traen espacios y acentos → encodeURI;

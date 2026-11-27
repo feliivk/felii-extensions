@@ -199,7 +199,12 @@ export class HiveToonsExtension implements HiveToonsImplementation {
     // Cadenas del estado: escapes JS (Seroval emite `<` como \x3C) y, después,
     // entidades HTML que vengan del propio contenido.
     private decodeString(text: string): string {
-        const unescaped = (text || "").replace(
+        return this.decodeEntities(this.unescapeJs(text));
+    }
+
+    // Solo los escapes JS (x/u/n...), sin tocar entidades HTML.
+    private unescapeJs(text: string): string {
+        return (text || "").replace(
             /\\(u\{[0-9a-fA-F]+\}|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|[\s\S])/g,
             (_m, esc: string) => {
                 if (esc[0] === "u") return String.fromCodePoint(parseInt(esc.replace(/[u{}]/g, ""), 16));
@@ -210,7 +215,6 @@ export class HiveToonsExtension implements HiveToonsImplementation {
                 return esc;
             },
         );
-        return this.decodeEntities(unescaped);
     }
 
     private decodeEntities(text: string): string {
@@ -238,9 +242,11 @@ export class HiveToonsExtension implements HiveToonsImplementation {
     }
 
     // Primer `key:"valor"` dentro de un bloque del estado (ya sin $R[n]=).
-    private strField(block: string, key: string): string | undefined {
+    // raw=true deja las entidades HTML sin decodificar (para pasar antes por htmlToText).
+    private strField(block: string, key: string, raw = false): string | undefined {
         const m = new RegExp(`[{,]${key}:"((?:\\\\.|[^"\\\\])*)"`).exec(block);
-        return m ? this.decodeString(m[1] ?? "") : undefined;
+        if (!m) return undefined;
+        return raw ? this.unescapeJs(m[1] ?? "") : this.decodeString(m[1] ?? "");
     }
 
     private numField(block: string, key: string): number | undefined {
@@ -348,8 +354,9 @@ export class HiveToonsExtension implements HiveToonsImplementation {
             .map((t) => t.trim())
             .filter((t) => t && t !== title);
 
-        let synopsis = this.htmlToText(this.strField(block, "postContent") || "");
-        if (!synopsis) synopsis = this.htmlToText(this.decodeEntities($('meta[property="og:description"]').attr("content") || ""));
+        // Entidades al final: un "&lt;Titulo&gt;" escapado no debe tomarse por etiqueta.
+        let synopsis = this.decodeEntities(this.htmlToText(this.strField(block, "postContent", true) || "")).trim();
+        if (!synopsis) synopsis = this.decodeEntities(this.htmlToText($('meta[property="og:description"]').attr("content") || "")).trim();
         if (!synopsis) synopsis = "No description available.";
 
         // Portada: featuredImage del post; si no es https, primera imagen del storage del sitio y luego og:image.
