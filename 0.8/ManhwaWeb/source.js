@@ -473,7 +473,7 @@ const USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) Apple
 const SEE_CACHE_TTL = 60000; // 1 min
 const SEE_CACHE_MAX = 50;
 exports.ManhwaWebInfo = {
-    version: '1.3.0',
+    version: '1.3.1',
     name: 'ManhwaWeb',
     icon: 'icon.png',
     author: 'Felii',
@@ -658,15 +658,31 @@ class ManhwaWeb extends types_1.Source {
         // Más reciente primero
         return chapters.reverse();
     }
+    // Los enlaces de capítulo de la API llevan el `_id` interno de la obra, y el sitio
+    // abre el lector con `link.replace(_id, real_id)`. En las obras donde ambos difieren
+    // (clases_1671363177 → secret_class_1679631363177-325_01) el lector solo responde al
+    // real_id, que es el mangaId. El chapterId guardado no se toca (el progreso de lectura
+    // va atado a él): se traduce aquí, y el original queda de respaldo.
+    readerIds(mangaId, chapterId) {
+        // `{slug}-{capítulo}_{versión}`: el slug puede traer `-`, el resto no
+        const dash = chapterId.lastIndexOf('-');
+        if (dash <= 0 || chapterId.startsWith(`${mangaId}-`))
+            return [chapterId];
+        return [`${mangaId}${chapterId.slice(dash)}`, chapterId];
+    }
     // 3. Páginas del capítulo
     async getChapterDetails(mangaId, chapterId) {
         let data;
-        try {
-            data = await this.fetchJson(`${API_URL}/chapters/see_new/${chapterId}`);
+        for (const id of this.readerIds(mangaId, chapterId)) {
+            try {
+                data = await this.fetchJson(`${API_URL}/chapters/see_new/${id}`);
+                break;
+            }
+            catch {
+                // siguiente candidato
+            }
         }
-        catch {
-            data = await this.fetchJson(`${API_URL}/chapters/see/${chapterId}`);
-        }
+        data ??= await this.fetchJson(`${API_URL}/chapters/see/${chapterId}`);
         const legacy = typeof data.chapter === "object" ? data.chapter?.img : undefined;
         const raw = Array.isArray(data.img) ? data.img : Array.isArray(legacy) ? legacy : [];
         // Solo URLs https: descarta cualquier esquema raro que traiga la API

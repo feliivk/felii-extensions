@@ -1,5 +1,5 @@
 {
-  "buildTime": "2026-12-02T03:03:36.554Z",
+  "buildTime": "2026-12-02T03:34:35.427Z",
   "builtWith": {
     "toolchain": "1.0.0-alpha.92",
     "types": "1.0.0-alpha.92"
@@ -94,7 +94,7 @@
     {
       "name": "ManhwaWeb",
       "description": "Lectura directa desde ManhwaWeb con API rápida",
-      "version": "1.2.0",
+      "version": "1.2.1",
       "icon": "icon.png",
       "language": "es",
       "contentRating": "MATURE",

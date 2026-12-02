@@ -363,16 +363,34 @@ export class ManhwaWebExtension implements ManhwaWebImplementation {
         return chapters.reverse();
     }
 
+    // Los enlaces de capítulo de la API llevan el `_id` interno de la obra, y el sitio
+    // abre el lector con `link.replace(_id, real_id)`. En las obras donde ambos difieren
+    // (clases_1671363177 → secret_class_1679631363177-325_01) el lector solo responde al
+    // real_id, que es el mangaId. El chapterId guardado no se toca (el progreso de lectura
+    // va atado a él): se traduce aquí, y el original queda de respaldo.
+    private readerIds(chapter: Chapter): string[] {
+        const id = chapter.chapterId;
+        const mangaId = chapter.sourceManga.mangaId;
+        // `{slug}-{capítulo}_{versión}`: el slug puede traer `-`, el resto no
+        const dash = id.lastIndexOf("-");
+        if (dash <= 0 || id.startsWith(`${mangaId}-`)) return [id];
+        return [`${mangaId}${id.slice(dash)}`, id];
+    }
+
     async getChapterDetails(chapter: Chapter): Promise<ChapterDetails> {
         // El lector usa /chapters/see_new (img en la raíz); el antiguo /chapters/see
         // (img dentro de chapter) da 404 en los capítulos nuevos y queda de respaldo.
         type ReaderResponse = { img?: string[]; chapter?: { img?: string[] } | number };
-        let data: ReaderResponse;
-        try {
-            data = await this.fetchJson<ReaderResponse>(`${API_URL}/chapters/see_new/${chapter.chapterId}`);
-        } catch {
-            data = await this.fetchJson<ReaderResponse>(`${API_URL}/chapters/see/${chapter.chapterId}`);
+        let data: ReaderResponse | undefined;
+        for (const id of this.readerIds(chapter)) {
+            try {
+                data = await this.fetchJson<ReaderResponse>(`${API_URL}/chapters/see_new/${id}`);
+                break;
+            } catch {
+                // siguiente candidato
+            }
         }
+        data ??= await this.fetchJson<ReaderResponse>(`${API_URL}/chapters/see/${chapter.chapterId}`);
         const legacy = typeof data.chapter === "object" ? data.chapter?.img : undefined;
         const raw = Array.isArray(data.img) ? data.img : Array.isArray(legacy) ? legacy : [];
         // Solo URLs https: descarta cualquier esquema raro que traiga la API

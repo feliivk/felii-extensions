@@ -29,7 +29,7 @@ const SEE_CACHE_TTL = 60_000; // 1 min
 const SEE_CACHE_MAX = 50;
 
 export const ManhwaWebInfo: SourceInfo = {
-    version: '1.3.0',
+    version: '1.3.1',
     name: 'ManhwaWeb',
     icon: 'icon.png',
     author: 'Felii',
@@ -290,17 +290,33 @@ export class ManhwaWeb extends Source {
         return chapters.reverse();
     }
 
+    // Los enlaces de capítulo de la API llevan el `_id` interno de la obra, y el sitio
+    // abre el lector con `link.replace(_id, real_id)`. En las obras donde ambos difieren
+    // (clases_1671363177 → secret_class_1679631363177-325_01) el lector solo responde al
+    // real_id, que es el mangaId. El chapterId guardado no se toca (el progreso de lectura
+    // va atado a él): se traduce aquí, y el original queda de respaldo.
+    private readerIds(mangaId: string, chapterId: string): string[] {
+        // `{slug}-{capítulo}_{versión}`: el slug puede traer `-`, el resto no
+        const dash = chapterId.lastIndexOf('-');
+        if (dash <= 0 || chapterId.startsWith(`${mangaId}-`)) return [chapterId];
+        return [`${mangaId}${chapterId.slice(dash)}`, chapterId];
+    }
+
     // 3. Páginas del capítulo
     async getChapterDetails(mangaId: string, chapterId: string): Promise<ChapterDetails> {
         // El lector usa /chapters/see_new (img en la raíz); el antiguo /chapters/see
         // (img dentro de chapter) da 404 en los capítulos nuevos y queda de respaldo.
         type ReaderResponse = { img?: string[]; chapter?: { img?: string[] } | number };
-        let data: ReaderResponse;
-        try {
-            data = await this.fetchJson<ReaderResponse>(`${API_URL}/chapters/see_new/${chapterId}`);
-        } catch {
-            data = await this.fetchJson<ReaderResponse>(`${API_URL}/chapters/see/${chapterId}`);
+        let data: ReaderResponse | undefined;
+        for (const id of this.readerIds(mangaId, chapterId)) {
+            try {
+                data = await this.fetchJson<ReaderResponse>(`${API_URL}/chapters/see_new/${id}`);
+                break;
+            } catch {
+                // siguiente candidato
+            }
         }
+        data ??= await this.fetchJson<ReaderResponse>(`${API_URL}/chapters/see/${chapterId}`);
         const legacy = typeof data.chapter === "object" ? data.chapter?.img : undefined;
         const raw = Array.isArray(data.img) ? data.img : Array.isArray(legacy) ? legacy : [];
         // Solo URLs https: descarta cualquier esquema raro que traiga la API
