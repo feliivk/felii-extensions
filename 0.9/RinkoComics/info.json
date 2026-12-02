@@ -1,0 +1,1 @@
+{"name":"Rinko Comics","description":"Manhwas en inglés de Rinko Comics (rinkocomics.com)","version":"1.0.0","icon":"icon.png","language":"en","contentRating":"MATURE","capabilities":[4,64,1,16],"badges":[{"label":"English","textColor":"#ffffff","backgroundColor":"#e8622c"}],"developers":[{"name":"Felii","github":"https://github.com/feliivk"}],"id":"RinkoComics"}

@@ -28,13 +28,13 @@ gets back into the typed schema Paperback expects (`SourceManga`, `Chapter`,
 `ChapterDetails`, `SearchResultItem`, `DiscoverSection`). The site is the input, a stable
 typed contract is the output — the adapter absorbs the difference.
 
-Nine sources for 0.9, ~3,800 lines of TypeScript. Two parsing strategies depending on
+Twelve sources for 0.9. Two parsing strategies depending on
 what the site actually exposes:
 
 | Source | Strategy |
 |---|---|
 | AsuraScans, ManhwaWeb, Olympus | JSON API |
-| HiveToons, MangaOni, NyxScans, Topcur, VortexScans, Webtoons, ZonaTMO | HTML parsing with `cheerio` |
+| HiveToons, MangaOni, NovelasLigeras, NyxScans, RinkoComics, Topcur, VortexScans, Webtoons, ZonaTMO | HTML parsing with `cheerio` |
 
 Every source implements the same shape:
 
