@@ -25,6 +25,7 @@ import {
     SourceManga,
     Tag,
     TagSection,
+    ToggleRow,
 } from "@paperback/types";
 
 import * as cheerio from "cheerio";
@@ -52,8 +53,30 @@ function getLanguage(): string {
     return v === "en" ? "en" : "es";
 }
 
+// --- Ajuste NSFW (+18) ---
+// Por defecto respeta el filtro de contenido adulto del perfil de la app;
+// el usuario puede sobreescribirlo desde los ajustes de la extensión.
+const NSFW_STATE_KEY = "webtoons.showNsfw";
+
+function getShowNsfw(): boolean {
+    const v = Application.getState(NSFW_STATE_KEY);
+    if (typeof v === "boolean") return v;
+    try {
+        return typeof Application.filterAdultTitles === "boolean" ? !Application.filterAdultTitles : true;
+    } catch {
+        return true;
+    }
+}
+
 class WebtoonsSettingsForm extends Form {
     private lang = getLanguage();
+    private showNsfw = getShowNsfw();
+
+    async updateShowNsfw(value: boolean): Promise<void> {
+        this.showNsfw = value;
+        Application.setState(value, NSFW_STATE_KEY);
+        this.reloadForm();
+    }
 
     async updateLanguage(value: string[]): Promise<void> {
         this.lang = value[0] === "en" ? "en" : "es";
@@ -80,6 +103,22 @@ class WebtoonsSettingsForm extends Form {
                             WebtoonsSettingsForm,
                             (value: string[]) => Promise<void>
                         >(this, "updateLanguage"),
+                    }),
+                ],
+            ),
+            Section(
+                {
+                    id: "contenido",
+                    footer: "Oculta de la búsqueda y de las secciones las series que Webtoons marca como no aptas para menores.",
+                },
+                [
+                    ToggleRow("show_nsfw", {
+                        title: "Mostrar contenido +18 (NSFW)",
+                        value: this.showNsfw,
+                        onValueChange: Application.Selector<
+                            WebtoonsSettingsForm,
+                            (value: boolean) => Promise<void>
+                        >(this, "updateShowNsfw"),
                     }),
                 ],
             ),
@@ -160,8 +199,12 @@ export class WebtoonsExtension implements WebtoonsImplementation {
         const html = await this.fetchText(`${WWW_URL}/episodeList?titleNo=${mangaId}`);
         const $ = cheerio.load(html);
 
+        // El <h1> parte los títulos largos con <br>: sin el espacio, .text() pega
+        // las palabras ("El ave guardiánque surca el mar").
+        const subj = $("h1.subj, h3.subj").first();
+        subj.find("br").replaceWith(" ");
         const title =
-            $("h1.subj, h3.subj").first().text().trim() ||
+            subj.text().replace(/\s+/g, " ").trim() ||
             $('meta[property="og:title"]').attr("content")?.trim() ||
             mangaId;
         const image = $('meta[property="og:image"]').attr("content") || FALLBACK_COVER;
@@ -248,11 +291,13 @@ export class WebtoonsExtension implements WebtoonsImplementation {
         const term = encodeURIComponent(query.title ?? "");
         const json = await this.fetchJson<any>(`${MOBILE_URL}/${lang}/search/result?keyword=${term}`);
 
+        const showNsfw = getShowNsfw();
         const items: SearchResultItem[] = [];
         const seen = new Set<string>();
         for (const t of json?.result?.webtoonResult?.titleList ?? []) {
             const id = String(t?.titleNo ?? "");
             if (!id || seen.has(id)) continue;
+            if (!showNsfw && t?.unsuitableForChildren) continue;
             seen.add(id);
             items.push({
                 mangaId: id,
@@ -286,6 +331,7 @@ export class WebtoonsExtension implements WebtoonsImplementation {
         const html = await this.fetchText(url);
         const $ = cheerio.load(html);
 
+        const showNsfw = getShowNsfw();
         const items: DiscoverSectionItem[] = [];
         const seen = new Set<string>();
 
@@ -309,6 +355,7 @@ export class WebtoonsExtension implements WebtoonsImplementation {
             seen.add(mangaId);
             const adult = a.closest("[data-title-unsuitable-for-children]").attr("data-title-unsuitable-for-children") === "true" ||
                 a.find('[data-title-unsuitable-for-children="true"]').length > 0;
+            if (adult && !showNsfw) return;
 
             const rating = adult ? ContentRating.ADULT : ContentRating.MATURE;
             if (section.type === DiscoverSectionType.featured) {

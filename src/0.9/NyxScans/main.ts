@@ -3,8 +3,11 @@ import {
     Chapter,
     ChapterDetails,
     ChapterProviding,
+    CloudflareBypassRequestProviding,
     CloudflareError,
     ContentRating,
+    Cookie,
+    CookieStorageInterceptor,
     DiscoverSection,
     DiscoverSectionItem,
     DiscoverSectionProviding,
@@ -35,6 +38,7 @@ const WEB_URL = "https://nyxscans.com";
 const API_URL = "https://api.nyxscans.com";
 const FALLBACK_COVER = "https://placehold.co/400x600.png?text=No+Cover";
 const CLOUDFLARE_RE = /_cf_chl_opt|challenge-platform|cf-turnstile|Just a moment/i;
+const COOKIE_STATE_KEY = "cookie_store_cookies";
 
 // Caché del HTML de /series/{slug} y del home (varias llamadas seguidas lo reutilizan)
 const PAGE_CACHE_TTL = 60_000;
@@ -52,6 +56,9 @@ const HOME_SECTIONS: { key: string; title: string; type: DiscoverSectionType }[]
 // Otras claves del estado que delimitan el final de una sección
 // (firstHeroImageSrc va justo después del slider, que es la última).
 const HOME_OTHER_KEYS = ["latestNovelPosts", "publishedCollections", "firstHeroImageSrc"];
+// Sección servida por la API (orden por visitas totales), no por el estado del home.
+const MOST_VIEWED_ID = "mostViewed";
+const MOST_VIEWED_PER_PAGE = 30;
 
 // --- NSFW (+18) setting ---
 // Series are flagged via genres (Adult / Mature / Ecchi...). Defaults to the
@@ -100,13 +107,60 @@ class NyxScansSettingsForm extends Form {
     }
 }
 
+function header(response: Response, name: string): string {
+    for (const [key, value] of Object.entries(response.headers ?? {})) {
+        if (key.toLowerCase() === name) return (value ?? "").toLowerCase();
+    }
+    return "";
+}
+
+// El WebView del bypass debe usar el mismo user-agent que las peticiones,
+// o la cookie cf_clearance que obtenga no valdrá para ellas.
+let cachedUserAgent = "";
+
+// La app muestra un aviso que abre el sitio en un WebView para resolver el desafío.
+function cloudflareError(): CloudflareError {
+    const headers: Record<string, string> = {};
+    if (cachedUserAgent) headers["user-agent"] = cachedUserAgent;
+    return new CloudflareError(
+        { url: `${WEB_URL}/`, method: "GET", headers },
+        "Cloudflare challenge on nyxscans.com: solve it and try again.",
+    );
+}
+
+// Las cookies llegan del puente nativo: `expires` puede venir como texto o número.
+function normalizeCookie(cookie: Cookie): Cookie | undefined {
+    if (!cookie?.name || !cookie.domain) return undefined;
+    const raw = cookie.expires as unknown;
+    let expires: Date | undefined;
+    if (raw instanceof Date) expires = raw;
+    else if (typeof raw === "string" || typeof raw === "number") expires = new Date(raw);
+    if (expires && isNaN(expires.getTime())) expires = undefined;
+    return { ...cookie, path: cookie.path || "/", expires };
+}
+
+// Un estado de cookies corrupto no debe tirar abajo la extensión al cargar el bundle.
+function createCookieStorage(): CookieStorageInterceptor {
+    try {
+        return new CookieStorageInterceptor({ storage: "stateManager" });
+    } catch {
+        try {
+            Application.setState(undefined, COOKIE_STATE_KEY);
+            return new CookieStorageInterceptor({ storage: "stateManager" });
+        } catch {
+            return new CookieStorageInterceptor({ storage: "memory" });
+        }
+    }
+}
+
 class NyxScansInterceptor extends PaperbackInterceptor {
     override async interceptRequest(request: Request): Promise<Request> {
+        cachedUserAgent = await Application.getDefaultUserAgent();
         request.headers = {
             ...request.headers,
             referer: `${WEB_URL}/`,
             origin: WEB_URL,
-            "user-agent": await Application.getDefaultUserAgent(),
+            "user-agent": cachedUserAgent,
             accept: "*/*",
         };
         return request;
@@ -114,9 +168,11 @@ class NyxScansInterceptor extends PaperbackInterceptor {
 
     override async interceptResponse(
         _request: Request,
-        _response: Response,
+        response: Response,
         data: ArrayBuffer,
     ): Promise<ArrayBuffer> {
+        // El "managed challenge" se anuncia con esta cabecera (también en imágenes).
+        if (header(response, "cf-mitigated") === "challenge") throw cloudflareError();
         return data;
     }
 }
@@ -126,7 +182,8 @@ type NyxScansImplementation = Extension &
     MangaProviding &
     ChapterProviding &
     DiscoverSectionProviding &
-    SettingsFormProviding;
+    SettingsFormProviding &
+    CloudflareBypassRequestProviding;
 
 // Capítulo tal como lo devuelve /api/chapters?postId=N
 type ApiChapter = {
@@ -143,6 +200,8 @@ type HomeTile = { mangaId: string; title: string; imageUrl: string; isAdult: boo
 
 export class NyxScansExtension implements NyxScansImplementation {
     requestManager = new NyxScansInterceptor("main");
+    // Guarda las cookies del bypass de Cloudflare (cf_clearance) y las reenvía en cada petición.
+    cookieStorage = createCookieStorage();
     globalRateLimiter = new BasicRateLimiter("rateLimiter", {
         numberOfRequests: 3,
         bufferInterval: 1,
@@ -153,7 +212,16 @@ export class NyxScansExtension implements NyxScansImplementation {
 
     async initialise(): Promise<void> {
         this.requestManager.registerInterceptor();
+        this.cookieStorage.registerInterceptor();
         this.globalRateLimiter.registerInterceptor();
+    }
+
+    // Callback clásico del bypass: la app sólo entrega las cookies del WebView.
+    async saveCloudflareBypassCookies(cookies: Cookie[]): Promise<void> {
+        for (const cookie of cookies ?? []) {
+            const normalized = normalizeCookie(cookie);
+            if (normalized) this.cookieStorage.setCookie(normalized);
+        }
     }
 
     async getSettingsForm(): Promise<Form> {
@@ -166,12 +234,7 @@ export class NyxScansExtension implements NyxScansImplementation {
         const [response, data] = await Application.scheduleRequest({ url, method: "GET" });
         const body = Application.arrayBufferToUTF8String(data);
         const blocked = response.status === 403 || response.status === 503 || response.status === 429;
-        if (blocked && CLOUDFLARE_RE.test(body.slice(0, 20_000))) {
-            throw new CloudflareError(
-                { url: `${WEB_URL}/`, method: "GET" },
-                "Cloudflare challenge on nyxscans.com: open the site in the browser to verify, then retry.",
-            );
-        }
+        if (blocked && CLOUDFLARE_RE.test(body.slice(0, 20_000))) throw cloudflareError();
         if (response.status < 200 || response.status >= 300) {
             throw new Error(`Nyx Scans request failed (HTTP ${response.status}): ${url}`);
         }
@@ -557,13 +620,53 @@ export class NyxScansExtension implements NyxScansImplementation {
     // ---- discover ----
 
     async getDiscoverSections(): Promise<DiscoverSection[]> {
-        return HOME_SECTIONS.map((s) => ({ id: s.key, title: s.title, type: s.type }));
+        // El home puede traer secciones vacías (en Vortex, weeklyPosts/monthlyPosts
+        // llegan como [] desde dic 2026): no se listan. Si el home no carga se
+        // devuelven todas y el error aparecerá al pedir los ítems.
+        let data = "";
+        try {
+            data = await this.getPageState("/");
+        } catch {
+            data = "";
+        }
+        const sections: DiscoverSection[] = HOME_SECTIONS
+            .filter((s) => !data || this.parseHomeSection(data, s.key).length > 0)
+            .map((s) => ({ id: s.key, title: s.title, type: s.type }));
+        sections.push({ id: MOST_VIEWED_ID, title: "Most Viewed", type: DiscoverSectionType.simpleCarousel });
+        return sections;
+    }
+
+    // Catálogo ordenado por visitas totales (/api/query), paginado.
+    private async getMostViewed(metadata: Metadata | undefined): Promise<PagedResults<DiscoverSectionItem>> {
+        const page = (metadata as { page?: number } | undefined)?.page ?? 1;
+        const json = await this.fetchJson<{ posts?: any[]; totalCount?: number }>(
+            `${API_URL}/api/query?perPage=${MOST_VIEWED_PER_PAGE}&page=${page}&orderBy=totalViews&orderDirection=desc`,
+        );
+        const posts = json?.posts ?? [];
+        const showNsfw = getShowNsfw();
+        const items: DiscoverSectionItem[] = [];
+        for (const post of posts) {
+            if (!showNsfw && this.postIsAdult(post)) continue;
+            const item = this.searchItemFromPost(post);
+            if (!item) continue;
+            items.push({
+                type: "simpleCarouselItem",
+                mangaId: item.mangaId,
+                imageUrl: item.imageUrl,
+                title: item.title,
+                contentRating: item.contentRating,
+            });
+        }
+        const hasNext = posts.length > 0 && page * MOST_VIEWED_PER_PAGE < (json?.totalCount ?? 0);
+        return { items, metadata: hasNext ? { page: page + 1 } : undefined };
     }
 
     async getDiscoverSectionItems(
         section: DiscoverSection,
-        _metadata: Metadata | undefined,
+        metadata: Metadata | undefined,
     ): Promise<PagedResults<DiscoverSectionItem>> {
+        if (section.id === MOST_VIEWED_ID) return this.getMostViewed(metadata);
+
         const data = await this.getPageState("/");
         const showNsfw = getShowNsfw();
         const tiles = this.parseHomeSection(data, section.id).filter((t) => showNsfw || !t.isAdult);

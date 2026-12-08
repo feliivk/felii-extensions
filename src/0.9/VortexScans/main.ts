@@ -50,6 +50,9 @@ const HOME_SECTIONS: { key: string; title: string; type: DiscoverSectionType }[]
 // Otras claves del estado que delimitan el final de una sección
 // (firstHeroImageSrc va justo después del slider, que es la última).
 const HOME_OTHER_KEYS = ["latestNovelPosts", "publishedCollections", "firstHeroImageSrc"];
+// Sección servida por la API (orden por visitas totales), no por el estado del home.
+const MOST_VIEWED_ID = "mostViewed";
+const MOST_VIEWED_PER_PAGE = 30;
 
 // --- NSFW (+18) setting ---
 // Series are flagged via genres (Adult / Mature / Ecchi...). Defaults to the
@@ -317,6 +320,10 @@ export class VortexScansExtension implements VortexScansImplementation {
         return { id: parseInt(m[1] ?? "", 10) || undefined, block: data.slice(start, end) };
     }
 
+    private isNovel(seriesType: unknown, novelFlag: unknown): boolean {
+        return novelFlag === true || String(seriesType || "").toUpperCase() === "NOVEL";
+    }
+
     private postIsAdult(post: any): boolean {
         return Array.isArray(post?.genres) && post.genres.some((g: any) => ADULT_GENRE_RE.test(g?.name || ""));
     }
@@ -326,6 +333,8 @@ export class VortexScansExtension implements VortexScansImplementation {
         const title = post?.postTitle;
         const image = post?.featuredImage || FALLBACK_COVER;
         if (!id || !title) return undefined;
+        // Las novelas no se pueden leer con este lector de imágenes.
+        if (this.isNovel(post?.seriesType, post?.isNovel)) return undefined;
         return {
             mangaId: this.toSafeId(id),
             title,
@@ -517,13 +526,53 @@ export class VortexScansExtension implements VortexScansImplementation {
     // ---- discover ----
 
     async getDiscoverSections(): Promise<DiscoverSection[]> {
-        return HOME_SECTIONS.map((s) => ({ id: s.key, title: s.title, type: s.type }));
+        // El home puede traer secciones vacías (en Vortex, weeklyPosts/monthlyPosts
+        // llegan como [] desde dic 2026): no se listan. Si el home no carga se
+        // devuelven todas y el error aparecerá al pedir los ítems.
+        let data = "";
+        try {
+            data = await this.getPageState("/");
+        } catch {
+            data = "";
+        }
+        const sections: DiscoverSection[] = HOME_SECTIONS
+            .filter((s) => !data || this.parseHomeSection(data, s.key).length > 0)
+            .map((s) => ({ id: s.key, title: s.title, type: s.type }));
+        sections.push({ id: MOST_VIEWED_ID, title: "Most Viewed", type: DiscoverSectionType.simpleCarousel });
+        return sections;
+    }
+
+    // Catálogo ordenado por visitas totales (/api/query), paginado.
+    private async getMostViewed(metadata: Metadata | undefined): Promise<PagedResults<DiscoverSectionItem>> {
+        const page = (metadata as { page?: number } | undefined)?.page ?? 1;
+        const json = await this.fetchJson<{ posts?: any[]; totalCount?: number }>(
+            `${API_URL}/api/query?perPage=${MOST_VIEWED_PER_PAGE}&page=${page}&orderBy=totalViews&orderDirection=desc`,
+        );
+        const posts = json?.posts ?? [];
+        const showNsfw = getShowNsfw();
+        const items: DiscoverSectionItem[] = [];
+        for (const post of posts) {
+            if (!showNsfw && this.postIsAdult(post)) continue;
+            const item = this.searchItemFromPost(post);
+            if (!item) continue;
+            items.push({
+                type: "simpleCarouselItem",
+                mangaId: item.mangaId,
+                imageUrl: item.imageUrl,
+                title: item.title,
+                contentRating: item.contentRating,
+            });
+        }
+        const hasNext = posts.length > 0 && page * MOST_VIEWED_PER_PAGE < (json?.totalCount ?? 0);
+        return { items, metadata: hasNext ? { page: page + 1 } : undefined };
     }
 
     async getDiscoverSectionItems(
         section: DiscoverSection,
-        _metadata: Metadata | undefined,
+        metadata: Metadata | undefined,
     ): Promise<PagedResults<DiscoverSectionItem>> {
+        if (section.id === MOST_VIEWED_ID) return this.getMostViewed(metadata);
+
         const data = await this.getPageState("/");
         const showNsfw = getShowNsfw();
         const tiles = this.parseHomeSection(data, section.id).filter((t) => showNsfw || !t.isAdult);

@@ -13,6 +13,7 @@ import {
     DiscoverSectionProviding,
     DiscoverSectionType,
     Extension,
+    Form,
     MangaProviding,
     Metadata,
     PagedResults,
@@ -22,9 +23,12 @@ import {
     SearchQuery,
     SearchResultItem,
     SearchResultsProviding,
+    Section,
+    SettingsFormProviding,
     SourceManga,
     Tag,
     TagSection,
+    ToggleRow,
 } from "@paperback/types";
 import * as cheerio from "cheerio";
 
@@ -182,6 +186,52 @@ function createCookieStorage(): CookieStorageInterceptor {
     }
 }
 
+// --- Ajuste NSFW (+18) ---
+// Por defecto respeta el filtro de contenido adulto del perfil de la app;
+// el usuario puede sobreescribirlo desde los ajustes de la extensión.
+const NSFW_STATE_KEY = "novelasligeras.showNsfw";
+
+function getShowNsfw(): boolean {
+    const v = Application.getState(NSFW_STATE_KEY);
+    if (typeof v === "boolean") return v;
+    try {
+        return typeof Application.filterAdultTitles === "boolean" ? !Application.filterAdultTitles : true;
+    } catch {
+        return true;
+    }
+}
+
+class NovelasLigerasSettingsForm extends Form {
+    private showNsfw = getShowNsfw();
+
+    async updateShowNsfw(value: boolean): Promise<void> {
+        this.showNsfw = value;
+        Application.setState(value, NSFW_STATE_KEY);
+        this.reloadForm();
+    }
+
+    override getSections() {
+        return [
+            Section(
+                {
+                    id: "contenido",
+                    footer: "Oculta de la búsqueda, los listados y los géneros las novelas de las categorías Adulto y Smut. La sección Novedades no trae ese dato y no se filtra.",
+                },
+                [
+                    ToggleRow("show_nsfw", {
+                        title: "Mostrar contenido +18 (NSFW)",
+                        value: this.showNsfw,
+                        onValueChange: Application.Selector<
+                            NovelasLigerasSettingsForm,
+                            (value: boolean) => Promise<void>
+                        >(this, "updateShowNsfw"),
+                    }),
+                ],
+            ),
+        ];
+    }
+}
+
 class NovelasLigerasInterceptor extends PaperbackInterceptor {
     override async interceptRequest(request: Request): Promise<Request> {
         // Debe coincidir con el user-agent del WebView del bypass: la cookie
@@ -219,6 +269,7 @@ type NovelasLigerasImplementation = Extension &
     MangaProviding &
     ChapterProviding &
     DiscoverSectionProviding &
+    SettingsFormProviding &
     CloudflareBypassRequestProviding;
 
 export class NovelasLigerasExtension implements NovelasLigerasImplementation {
@@ -242,6 +293,10 @@ export class NovelasLigerasExtension implements NovelasLigerasImplementation {
         this.cookieStorage.registerInterceptor();
         this.globalRateLimiter.registerInterceptor();
         log(`cookies guardadas al iniciar: ${describeCookies([...this.cookieStorage.cookies])}`);
+    }
+
+    async getSettingsForm(): Promise<Form> {
+        return new NovelasLigerasSettingsForm();
     }
 
     // ---- Cloudflare ----
@@ -925,8 +980,9 @@ export class NovelasLigerasExtension implements NovelasLigerasImplementation {
         else url = this.listingUrl("populares", page, "popularity");
 
         const grid = await this.fetchGrid(url, page);
+        const showNsfw = getShowNsfw();
         return {
-            items: this.toSearchItems(grid.items),
+            items: this.toSearchItems(grid.items.filter((item) => showNsfw || item.contentRating !== ContentRating.ADULT)),
             metadata: grid.hasNext ? { page: page + 1 } : undefined,
         };
     }
@@ -1001,7 +1057,8 @@ export class NovelasLigerasExtension implements NovelasLigerasImplementation {
         }
 
         if (section.id === "generos") {
-            const items: DiscoverSectionItem[] = GENRES.map((genre) => ({
+            const showNsfw = getShowNsfw();
+            const items: DiscoverSectionItem[] = GENRES.filter((genre) => showNsfw || !ADULT_GENRES.has(genre.id)).map((genre) => ({
                 type: "genresCarouselItem",
                 name: genre.title,
                 searchQuery: { title: "", metadata: { genre: genre.id } },
@@ -1016,13 +1073,16 @@ export class NovelasLigerasExtension implements NovelasLigerasImplementation {
             : this.listingUrl(section.id, page);
 
         const grid = await this.fetchGrid(url, page);
-        const items: DiscoverSectionItem[] = grid.items.map((item) => ({
-            type: "simpleCarouselItem",
-            mangaId: item.mangaId,
-            imageUrl: item.cover,
-            title: item.title,
-            contentRating: item.contentRating,
-        }));
+        const showNsfw = getShowNsfw();
+        const items: DiscoverSectionItem[] = grid.items
+            .filter((item) => showNsfw || item.contentRating !== ContentRating.ADULT)
+            .map((item) => ({
+                type: "simpleCarouselItem",
+                mangaId: item.mangaId,
+                imageUrl: item.cover,
+                title: item.title,
+                contentRating: item.contentRating,
+            }));
 
         return { items, metadata: grid.hasNext ? { page: page + 1 } : undefined };
     }

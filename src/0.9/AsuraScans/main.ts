@@ -3,7 +3,11 @@ import {
     Chapter,
     ChapterDetails,
     ChapterProviding,
+    CloudflareBypassRequestProviding,
+    CloudflareError,
     ContentRating,
+    Cookie,
+    CookieStorageInterceptor,
     DiscoverSection,
     DiscoverSectionItem,
     DiscoverSectionProviding,
@@ -30,17 +34,66 @@ const FALLBACK_COVER = "https://placehold.co/400x600.png?text=No+Cover";
 
 const SERIES_CACHE_TTL = 60_000;
 const SERIES_CACHE_MAX = 30;
+const COOKIE_STATE_KEY = "cookie_store_cookies";
+const CLOUDFLARE_RE = /_cf_chl_opt|challenge-platform|cf-turnstile|Just a moment/i;
 
 interface AsuraMetadata {
     page?: number;
 }
 
+function header(response: Response, name: string): string {
+    for (const [key, value] of Object.entries(response.headers ?? {})) {
+        if (key.toLowerCase() === name) return (value ?? "").toLowerCase();
+    }
+    return "";
+}
+
+// El WebView del bypass debe usar el mismo user-agent que las peticiones,
+// o la cookie cf_clearance que obtenga no valdrá para ellas.
+let cachedUserAgent = "";
+
+// La app muestra un aviso que abre el sitio en un WebView para resolver el desafío.
+function cloudflareError(): CloudflareError {
+    const headers: Record<string, string> = {};
+    if (cachedUserAgent) headers["user-agent"] = cachedUserAgent;
+    return new CloudflareError(
+        { url: `${WEB_URL}/`, method: "GET", headers },
+        "Cloudflare challenge on asurascans.com: solve it and try again.",
+    );
+}
+
+// Las cookies llegan del puente nativo: `expires` puede venir como texto o número.
+function normalizeCookie(cookie: Cookie): Cookie | undefined {
+    if (!cookie?.name || !cookie.domain) return undefined;
+    const raw = cookie.expires as unknown;
+    let expires: Date | undefined;
+    if (raw instanceof Date) expires = raw;
+    else if (typeof raw === "string" || typeof raw === "number") expires = new Date(raw);
+    if (expires && isNaN(expires.getTime())) expires = undefined;
+    return { ...cookie, path: cookie.path || "/", expires };
+}
+
+// Un estado de cookies corrupto no debe tirar abajo la extensión al cargar el bundle.
+function createCookieStorage(): CookieStorageInterceptor {
+    try {
+        return new CookieStorageInterceptor({ storage: "stateManager" });
+    } catch {
+        try {
+            Application.setState(undefined, COOKIE_STATE_KEY);
+            return new CookieStorageInterceptor({ storage: "stateManager" });
+        } catch {
+            return new CookieStorageInterceptor({ storage: "memory" });
+        }
+    }
+}
+
 class AsuraScansInterceptor extends PaperbackInterceptor {
     override async interceptRequest(request: Request): Promise<Request> {
+        cachedUserAgent = await Application.getDefaultUserAgent();
         request.headers = {
             ...request.headers,
             referer: `${WEB_URL}/`,
-            "user-agent": await Application.getDefaultUserAgent(),
+            "user-agent": cachedUserAgent,
             accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         };
         return request;
@@ -48,9 +101,11 @@ class AsuraScansInterceptor extends PaperbackInterceptor {
 
     override async interceptResponse(
         _request: Request,
-        _response: Response,
+        response: Response,
         data: ArrayBuffer,
     ): Promise<ArrayBuffer> {
+        // El "managed challenge" se anuncia con esta cabecera (también en imágenes).
+        if (header(response, "cf-mitigated") === "challenge") throw cloudflareError();
         return data;
     }
 }
@@ -59,10 +114,13 @@ type AsuraScansImplementation = Extension &
     SearchResultsProviding &
     MangaProviding &
     ChapterProviding &
-    DiscoverSectionProviding;
+    DiscoverSectionProviding &
+    CloudflareBypassRequestProviding;
 
 export class AsuraScansExtension implements AsuraScansImplementation {
     requestManager = new AsuraScansInterceptor("main");
+    // Guarda las cookies del bypass de Cloudflare (cf_clearance) y las reenvía en cada petición.
+    cookieStorage = createCookieStorage();
     globalRateLimiter = new BasicRateLimiter("rateLimiter", {
         numberOfRequests: 3,
         bufferInterval: 1,
@@ -73,19 +131,30 @@ export class AsuraScansExtension implements AsuraScansImplementation {
 
     async initialise(): Promise<void> {
         this.requestManager.registerInterceptor();
+        this.cookieStorage.registerInterceptor();
         this.globalRateLimiter.registerInterceptor();
+    }
+
+    // Callback clásico del bypass: la app sólo entrega las cookies del WebView.
+    async saveCloudflareBypassCookies(cookies: Cookie[]): Promise<void> {
+        for (const cookie of cookies ?? []) {
+            const normalized = normalizeCookie(cookie);
+            if (normalized) this.cookieStorage.setCookie(normalized);
+        }
     }
 
     // ---- fetch helpers ----
 
     private async fetchText(url: string): Promise<string> {
         const [response, data] = await Application.scheduleRequest({ url, method: "GET" });
-        if (response.status === 503 || response.status === 403) {
-            throw new Error(`Cloudflare blocked the request (${response.status}). Open ${WEB_URL} in the app to solve the challenge.`);
+        const body = Application.arrayBufferToUTF8String(data);
+        if (response.status === 503 || response.status === 403 || response.status === 429) {
+            if (CLOUDFLARE_RE.test(body.slice(0, 20_000))) throw cloudflareError();
+            throw new Error(`Asura Scans rejected the request (HTTP ${response.status})`);
         }
         if (response.status === 404) throw new Error("Content not found (404)");
         // Desescapar comillas para poder extraer los props serializados con regex
-        return Application.arrayBufferToUTF8String(data).replace(/&quot;/g, '"');
+        return body.replace(/&quot;/g, '"');
     }
 
     private async getSeriesHTML(mangaId: string): Promise<string> {
@@ -256,7 +325,8 @@ export class AsuraScansExtension implements AsuraScansImplementation {
 
         // 2) Metadatos (título, fecha, lock) desde los objetos serializados
         const meta = new Map<string, { title?: string; publishDate?: Date; locked: boolean }>();
-        const chapRe = /"number":\[0,([\d.]+)\],"title":\[0,(?:"((?:\\.|[^"\\])*)"|null)\],"slug":\[0,"chapter-[A-Za-z0-9_.-]+"\]/g;
+        // Dic 2026: el sitio omite "title" en los capítulos sin título, así que es opcional.
+        const chapRe = /"number":\[0,([\d.]+)\],(?:"title":\[0,(?:"((?:\\.|[^"\\])*)"|null)\],)?"slug":\[0,"chapter-[A-Za-z0-9_.-]+"\]/g;
         const matches: { m: RegExpExecArray; index: number }[] = [];
         let m: RegExpExecArray | null;
         while ((m = chapRe.exec(data)) !== null) matches.push({ m, index: m.index });

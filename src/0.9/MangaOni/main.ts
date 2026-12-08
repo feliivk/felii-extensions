@@ -3,12 +3,17 @@ import {
     Chapter,
     ChapterDetails,
     ChapterProviding,
+    CloudflareBypassRequestProviding,
+    CloudflareError,
     ContentRating,
+    Cookie,
+    CookieStorageInterceptor,
     DiscoverSection,
     DiscoverSectionItem,
     DiscoverSectionProviding,
     DiscoverSectionType,
     Extension,
+    Form,
     MangaProviding,
     Metadata,
     PagedResults,
@@ -18,9 +23,12 @@ import {
     SearchQuery,
     SearchResultItem,
     SearchResultsProviding,
+    Section,
+    SettingsFormProviding,
     SourceManga,
     Tag,
     TagSection,
+    ToggleRow,
 } from "@paperback/types";
 
 import * as cheerio from "cheerio";
@@ -32,6 +40,8 @@ const FALLBACK_COVER = "https://placehold.co/400x600.png?text=No+Cover";
 // Caché del HTML de la ficha (compartido por getMangaDetails y getChapters)
 const SERIES_CACHE_TTL = 60_000;
 const SERIES_CACHE_MAX = 30;
+const COOKIE_STATE_KEY = "cookie_store_cookies";
+const CLOUDFLARE_RE = /_cf_chl_opt|challenge-platform|cf-turnstile|Just a moment/i;
 
 // Prefijos de tipo válidos en las URLs de serie: /<tipo>/<slug>/
 const TYPE_PREFIXES = ["manga", "manhwa", "manhua", "oneshot", "novela"];
@@ -40,12 +50,105 @@ interface OniMetadata {
     page?: number;
 }
 
+// --- Ajuste NSFW (+18) ---
+// Por defecto respeta el filtro de contenido adulto del perfil de la app;
+// el usuario puede sobreescribirlo desde los ajustes de la extensión.
+const NSFW_STATE_KEY = "mangaoni.showNsfw";
+
+function getShowNsfw(): boolean {
+    const v = Application.getState(NSFW_STATE_KEY);
+    if (typeof v === "boolean") return v;
+    try {
+        return typeof Application.filterAdultTitles === "boolean" ? !Application.filterAdultTitles : true;
+    } catch {
+        return true;
+    }
+}
+
+class MangaOniSettingsForm extends Form {
+    private showNsfw = getShowNsfw();
+
+    async updateShowNsfw(value: boolean): Promise<void> {
+        this.showNsfw = value;
+        Application.setState(value, NSFW_STATE_KEY);
+        this.reloadForm();
+    }
+
+    override getSections() {
+        return [
+            Section(
+                {
+                    id: "contenido",
+                    footer: "Aplica a las secciones de descubrimiento (el directorio del sitio oculta el +18 por defecto). La búsqueda del sitio no distingue el contenido +18 y no se filtra.",
+                },
+                [
+                    ToggleRow("show_nsfw", {
+                        title: "Mostrar contenido +18 (NSFW)",
+                        value: this.showNsfw,
+                        onValueChange: Application.Selector<
+                            MangaOniSettingsForm,
+                            (value: boolean) => Promise<void>
+                        >(this, "updateShowNsfw"),
+                    }),
+                ],
+            ),
+        ];
+    }
+}
+
+function header(response: Response, name: string): string {
+    for (const [key, value] of Object.entries(response.headers ?? {})) {
+        if (key.toLowerCase() === name) return (value ?? "").toLowerCase();
+    }
+    return "";
+}
+
+// El WebView del bypass debe usar el mismo user-agent que las peticiones,
+// o la cookie cf_clearance que obtenga no valdrá para ellas.
+let cachedUserAgent = "";
+
+// La app muestra un aviso que abre el sitio en un WebView para resolver el desafío.
+function cloudflareError(): CloudflareError {
+    const headers: Record<string, string> = {};
+    if (cachedUserAgent) headers["user-agent"] = cachedUserAgent;
+    return new CloudflareError(
+        { url: `${WEB_URL}/`, method: "GET", headers },
+        "Cloudflare pide verificación: resuelve el desafío para manga-oni.com y vuelve a intentarlo.",
+    );
+}
+
+// Las cookies llegan del puente nativo: `expires` puede venir como texto o número.
+function normalizeCookie(cookie: Cookie): Cookie | undefined {
+    if (!cookie?.name || !cookie.domain) return undefined;
+    const raw = cookie.expires as unknown;
+    let expires: Date | undefined;
+    if (raw instanceof Date) expires = raw;
+    else if (typeof raw === "string" || typeof raw === "number") expires = new Date(raw);
+    if (expires && isNaN(expires.getTime())) expires = undefined;
+    return { ...cookie, path: cookie.path || "/", expires };
+}
+
+// Un estado de cookies corrupto no debe tirar abajo la extensión al cargar el bundle.
+function createCookieStorage(): CookieStorageInterceptor {
+    try {
+        return new CookieStorageInterceptor({ storage: "stateManager" });
+    } catch {
+        try {
+            Application.setState(undefined, COOKIE_STATE_KEY);
+            return new CookieStorageInterceptor({ storage: "stateManager" });
+        } catch {
+            return new CookieStorageInterceptor({ storage: "memory" });
+        }
+    }
+}
+
 class MangaOniInterceptor extends PaperbackInterceptor {
     override async interceptRequest(request: Request): Promise<Request> {
+        cachedUserAgent = await Application.getDefaultUserAgent();
         request.headers = {
             ...request.headers,
             referer: `${WEB_URL}/`,
-            "user-agent": await Application.getDefaultUserAgent(),
+            "user-agent": cachedUserAgent,
             accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
         };
         return request;
@@ -53,9 +156,11 @@ class MangaOniInterceptor extends PaperbackInterceptor {
 
     override async interceptResponse(
         _request: Request,
-        _response: Response,
+        response: Response,
         data: ArrayBuffer,
     ): Promise<ArrayBuffer> {
+        // El "managed challenge" se anuncia con esta cabecera (también en imágenes).
+        if (header(response, "cf-mitigated") === "challenge") throw cloudflareError();
         return data;
     }
 }
@@ -64,10 +169,14 @@ type MangaOniImplementation = Extension &
     SearchResultsProviding &
     MangaProviding &
     ChapterProviding &
-    DiscoverSectionProviding;
+    DiscoverSectionProviding &
+    SettingsFormProviding &
+    CloudflareBypassRequestProviding;
 
 export class MangaOniExtension implements MangaOniImplementation {
     requestManager = new MangaOniInterceptor("main");
+    // Guarda las cookies del bypass de Cloudflare (cf_clearance) y las reenvía en cada petición.
+    cookieStorage = createCookieStorage();
     globalRateLimiter = new BasicRateLimiter("rateLimiter", {
         numberOfRequests: 3,
         bufferInterval: 1,
@@ -78,17 +187,32 @@ export class MangaOniExtension implements MangaOniImplementation {
 
     async initialise(): Promise<void> {
         this.requestManager.registerInterceptor();
+        this.cookieStorage.registerInterceptor();
         this.globalRateLimiter.registerInterceptor();
+    }
+
+    async getSettingsForm(): Promise<Form> {
+        return new MangaOniSettingsForm();
+    }
+
+    // Callback clásico del bypass: la app sólo entrega las cookies del WebView.
+    async saveCloudflareBypassCookies(cookies: Cookie[]): Promise<void> {
+        for (const cookie of cookies ?? []) {
+            const normalized = normalizeCookie(cookie);
+            if (normalized) this.cookieStorage.setCookie(normalized);
+        }
     }
 
     // ---- fetch helpers ----
 
     private async fetchText(url: string): Promise<string> {
         const [response, data] = await Application.scheduleRequest({ url, method: "GET" });
-        if (response.status === 503 || response.status === 403) {
-            throw new Error(`Cloudflare bloqueó la petición (${response.status}). Abre ${WEB_URL} en la app y resuelve el desafío.`);
+        const body = Application.arrayBufferToUTF8String(data);
+        if (response.status === 503 || response.status === 403 || response.status === 429) {
+            if (CLOUDFLARE_RE.test(body.slice(0, 20_000))) throw cloudflareError();
+            throw new Error(`El sitio rechazó la petición (${response.status}): ${url}`);
         }
-        return Application.arrayBufferToUTF8String(data);
+        return body;
     }
 
     private async getSeriesHTML(mangaId: string): Promise<string> {
@@ -354,7 +478,9 @@ export class MangaOniExtension implements MangaOniImplementation {
     ): Promise<PagedResults<DiscoverSectionItem>> {
         const page = (metadata as OniMetadata | undefined)?.page ?? 1;
         const filtro = section.id === "populares" ? "visitas" : "id";
-        const html = await this.fetchText(`${WEB_URL}/directorio?filtro=${filtro}&orden=desc&p=${page}`);
+        // adulto: "false" = mostrar todo, "0" = sin +18 (lo que el sitio aplica por defecto)
+        const adulto = getShowNsfw() ? "false" : "0";
+        const html = await this.fetchText(`${WEB_URL}/directorio?filtro=${filtro}&orden=desc&adulto=${adulto}&p=${page}`);
 
         const isFeatured = section.type === DiscoverSectionType.featured;
         const items: DiscoverSectionItem[] = this.parseCards(html).map((t) =>

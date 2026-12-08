@@ -3,12 +3,17 @@ import {
     Chapter,
     ChapterDetails,
     ChapterProviding,
+    CloudflareBypassRequestProviding,
+    CloudflareError,
     ContentRating,
+    Cookie,
+    CookieStorageInterceptor,
     DiscoverSection,
     DiscoverSectionItem,
     DiscoverSectionProviding,
     DiscoverSectionType,
     Extension,
+    Form,
     MangaProviding,
     Metadata,
     PagedResults,
@@ -18,9 +23,12 @@ import {
     SearchQuery,
     SearchResultItem,
     SearchResultsProviding,
+    Section,
+    SettingsFormProviding,
     SourceManga,
     Tag,
     TagSection,
+    ToggleRow,
 } from "@paperback/types";
 
 import * as cheerio from "cheerio";
@@ -32,17 +40,115 @@ const FALLBACK_COVER = "https://placehold.co/400x600.png?text=No+Cover";
 // Caché del HTML de /library/{id} (compartido por getMangaDetails y getChapters)
 const SERIES_CACHE_TTL = 60_000;
 const SERIES_CACHE_MAX = 30;
+const COOKIE_STATE_KEY = "cookie_store_cookies";
+const CLOUDFLARE_RE = /_cf_chl_opt|challenge-platform|cf-turnstile|Just a moment/i;
+// Género "+18" de la biblioteca: excluirlo en el servidor deja las páginas casi completas
+// cuando el ajuste +18 está apagado (el resto se descarta por la insignia de la card).
+const ADULT_GENRE_PARAM = "&exclude_genders%5B%5D=27";
 
 interface ZonaMetadata {
     page?: number;
 }
 
+// --- Ajuste NSFW (+18) ---
+// Por defecto respeta el filtro de contenido adulto del perfil de la app;
+// el usuario puede sobreescribirlo desde los ajustes de la extensión.
+const NSFW_STATE_KEY = "zonatmo.showNsfw";
+
+function getShowNsfw(): boolean {
+    const v = Application.getState(NSFW_STATE_KEY);
+    if (typeof v === "boolean") return v;
+    try {
+        return typeof Application.filterAdultTitles === "boolean" ? !Application.filterAdultTitles : true;
+    } catch {
+        return true;
+    }
+}
+
+class ZonaTMOSettingsForm extends Form {
+    private showNsfw = getShowNsfw();
+
+    async updateShowNsfw(value: boolean): Promise<void> {
+        this.showNsfw = value;
+        Application.setState(value, NSFW_STATE_KEY);
+        this.reloadForm();
+    }
+
+    override getSections() {
+        return [
+            Section(
+                {
+                    id: "contenido",
+                    footer: "Oculta de la búsqueda y de las secciones las obras que ZonaTMO marca como +18.",
+                },
+                [
+                    ToggleRow("show_nsfw", {
+                        title: "Mostrar contenido +18 (NSFW)",
+                        value: this.showNsfw,
+                        onValueChange: Application.Selector<
+                            ZonaTMOSettingsForm,
+                            (value: boolean) => Promise<void>
+                        >(this, "updateShowNsfw"),
+                    }),
+                ],
+            ),
+        ];
+    }
+}
+
+function header(response: Response, name: string): string {
+    for (const [key, value] of Object.entries(response.headers ?? {})) {
+        if (key.toLowerCase() === name) return (value ?? "").toLowerCase();
+    }
+    return "";
+}
+
+// El WebView del bypass debe usar el mismo user-agent que las peticiones,
+// o la cookie cf_clearance que obtenga no valdrá para ellas.
+let cachedUserAgent = "";
+
+// La app muestra un aviso que abre el sitio en un WebView para resolver el desafío.
+function cloudflareError(): CloudflareError {
+    const headers: Record<string, string> = {};
+    if (cachedUserAgent) headers["user-agent"] = cachedUserAgent;
+    return new CloudflareError(
+        { url: `${WEB_URL}/`, method: "GET", headers },
+        "Cloudflare pide verificación: resuelve el desafío para zonatmo.org y vuelve a intentarlo.",
+    );
+}
+
+// Las cookies llegan del puente nativo: `expires` puede venir como texto o número.
+function normalizeCookie(cookie: Cookie): Cookie | undefined {
+    if (!cookie?.name || !cookie.domain) return undefined;
+    const raw = cookie.expires as unknown;
+    let expires: Date | undefined;
+    if (raw instanceof Date) expires = raw;
+    else if (typeof raw === "string" || typeof raw === "number") expires = new Date(raw);
+    if (expires && isNaN(expires.getTime())) expires = undefined;
+    return { ...cookie, path: cookie.path || "/", expires };
+}
+
+// Un estado de cookies corrupto no debe tirar abajo la extensión al cargar el bundle.
+function createCookieStorage(): CookieStorageInterceptor {
+    try {
+        return new CookieStorageInterceptor({ storage: "stateManager" });
+    } catch {
+        try {
+            Application.setState(undefined, COOKIE_STATE_KEY);
+            return new CookieStorageInterceptor({ storage: "stateManager" });
+        } catch {
+            return new CookieStorageInterceptor({ storage: "memory" });
+        }
+    }
+}
+
 class ZonaTMOInterceptor extends PaperbackInterceptor {
     override async interceptRequest(request: Request): Promise<Request> {
+        cachedUserAgent = await Application.getDefaultUserAgent();
         request.headers = {
             ...request.headers,
             referer: `${WEB_URL}/`,
-            "user-agent": await Application.getDefaultUserAgent(),
+            "user-agent": cachedUserAgent,
             accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
         };
         return request;
@@ -50,9 +156,11 @@ class ZonaTMOInterceptor extends PaperbackInterceptor {
 
     override async interceptResponse(
         _request: Request,
-        _response: Response,
+        response: Response,
         data: ArrayBuffer,
     ): Promise<ArrayBuffer> {
+        // El "managed challenge" se anuncia con esta cabecera (también en imágenes).
+        if (header(response, "cf-mitigated") === "challenge") throw cloudflareError();
         return data;
     }
 }
@@ -61,10 +169,14 @@ type ZonaTMOImplementation = Extension &
     SearchResultsProviding &
     MangaProviding &
     ChapterProviding &
-    DiscoverSectionProviding;
+    DiscoverSectionProviding &
+    SettingsFormProviding &
+    CloudflareBypassRequestProviding;
 
 export class ZonaTMOExtension implements ZonaTMOImplementation {
     requestManager = new ZonaTMOInterceptor("main");
+    // Guarda las cookies del bypass de Cloudflare (cf_clearance) y las reenvía en cada petición.
+    cookieStorage = createCookieStorage();
     globalRateLimiter = new BasicRateLimiter("rateLimiter", {
         numberOfRequests: 3,
         bufferInterval: 1,
@@ -75,17 +187,32 @@ export class ZonaTMOExtension implements ZonaTMOImplementation {
 
     async initialise(): Promise<void> {
         this.requestManager.registerInterceptor();
+        this.cookieStorage.registerInterceptor();
         this.globalRateLimiter.registerInterceptor();
+    }
+
+    async getSettingsForm(): Promise<Form> {
+        return new ZonaTMOSettingsForm();
+    }
+
+    // Callback clásico del bypass: la app sólo entrega las cookies del WebView.
+    async saveCloudflareBypassCookies(cookies: Cookie[]): Promise<void> {
+        for (const cookie of cookies ?? []) {
+            const normalized = normalizeCookie(cookie);
+            if (normalized) this.cookieStorage.setCookie(normalized);
+        }
     }
 
     // ---- fetch helpers ----
 
     private async fetchText(url: string): Promise<string> {
         const [response, data] = await Application.scheduleRequest({ url, method: "GET" });
-        if (response.status === 503 || response.status === 403) {
-            throw new Error(`Cloudflare bloqueó la petición (${response.status}). Abre ${WEB_URL} en la app y resuelve el desafío.`);
+        const body = Application.arrayBufferToUTF8String(data);
+        if (response.status === 503 || response.status === 403 || response.status === 429) {
+            if (CLOUDFLARE_RE.test(body.slice(0, 20_000))) throw cloudflareError();
+            throw new Error(`El sitio rechazó la petición (${response.status}): ${url}`);
         }
-        return Application.arrayBufferToUTF8String(data);
+        return body;
     }
 
     private async getSeriesHTML(mangaId: string): Promise<string> {
@@ -143,9 +270,9 @@ export class ZonaTMOExtension implements ZonaTMOImplementation {
     }
 
     // Parsea las cards de /biblioteca (búsqueda y discover comparten markup)
-    private parseLibraryCards(html: string): { mangaId: string; title: string; imageUrl: string }[] {
+    private parseLibraryCards(html: string): { mangaId: string; title: string; imageUrl: string; isAdult: boolean }[] {
         const $ = cheerio.load(html);
-        const out: { mangaId: string; title: string; imageUrl: string }[] = [];
+        const out: { mangaId: string; title: string; imageUrl: string; isAdult: boolean }[] = [];
         const seen = new Set<string>();
 
         $("div.element").each((_i, el) => {
@@ -169,7 +296,9 @@ export class ZonaTMOExtension implements ZonaTMOImplementation {
 
             if (!title) return;
             seen.add(mangaId);
-            out.push({ mangaId, title, imageUrl: image });
+            // Insignia "+18" de la card (span.book-meta-mature)
+            const isAdult = card.find(".book-meta-mature").length > 0;
+            out.push({ mangaId, title, imageUrl: image, isAdult });
         });
         return out;
     }
@@ -255,6 +384,9 @@ export class ZonaTMOExtension implements ZonaTMOImplementation {
         const tagGroups: TagSection[] = [];
         if (tags.length > 0) tagGroups.push({ id: "genres", title: "Géneros", tags });
 
+        // Aviso "+18" de la ficha (o el género /tag/18)
+        const isAdult = $("#manga-mature-notice").length > 0 || seenTags.has("18");
+
         return {
             mangaId,
             mangaInfo: {
@@ -262,7 +394,7 @@ export class ZonaTMOExtension implements ZonaTMOImplementation {
                 secondaryTitles: altTitles,
                 thumbnailUrl: image,
                 synopsis,
-                contentRating: ContentRating.MATURE,
+                contentRating: isAdult ? ContentRating.ADULT : ContentRating.MATURE,
                 status,
                 author,
                 tagGroups,
@@ -342,16 +474,21 @@ export class ZonaTMOExtension implements ZonaTMOImplementation {
     ): Promise<PagedResults<SearchResultItem>> {
         const page = (metadata as ZonaMetadata | undefined)?.page ?? 1;
         const term = encodeURIComponent(query.title ?? "");
-        const html = await this.fetchText(`${WEB_URL}/biblioteca?title=${term}&filter_by=title&page=${page}`);
+        const showNsfw = getShowNsfw();
+        const html = await this.fetchText(
+            `${WEB_URL}/biblioteca?title=${term}&filter_by=title&page=${page}${showNsfw ? "" : ADULT_GENRE_PARAM}`,
+        );
 
         // Sin contentRating explícito la app trata el ítem como "Unknown" y
         // difumina la portada con una "U"; se declara siempre.
-        const items: SearchResultItem[] = this.parseLibraryCards(html).map((t) => ({
-            mangaId: t.mangaId,
-            title: t.title,
-            imageUrl: t.imageUrl,
-            contentRating: ContentRating.MATURE,
-        }));
+        const items: SearchResultItem[] = this.parseLibraryCards(html)
+            .filter((t) => showNsfw || !t.isAdult)
+            .map((t) => ({
+                mangaId: t.mangaId,
+                title: t.title,
+                imageUrl: t.imageUrl,
+                contentRating: t.isAdult ? ContentRating.ADULT : ContentRating.MATURE,
+            }));
 
         return { items, metadata: this.hasNextPage(html) ? { page: page + 1 } : undefined };
     }
@@ -371,16 +508,25 @@ export class ZonaTMOExtension implements ZonaTMOImplementation {
     ): Promise<PagedResults<DiscoverSectionItem>> {
         const page = (metadata as ZonaMetadata | undefined)?.page ?? 1;
         const orderItem = section.id === "populares" ? "likes_count" : "creation";
+        const showNsfw = getShowNsfw();
         const html = await this.fetchText(
-            `${WEB_URL}/biblioteca?order_item=${orderItem}&order_dir=desc&filter_by=title&page=${page}`,
+            `${WEB_URL}/biblioteca?order_item=${orderItem}&order_dir=desc&filter_by=title&page=${page}${showNsfw ? "" : ADULT_GENRE_PARAM}`,
         );
 
         const isFeatured = section.type === DiscoverSectionType.featured;
-        const items: DiscoverSectionItem[] = this.parseLibraryCards(html).map((t) =>
-            isFeatured
-                ? { type: "featuredCarouselItem", mangaId: t.mangaId, imageUrl: t.imageUrl, title: t.title, contentRating: ContentRating.MATURE }
-                : { type: "simpleCarouselItem", mangaId: t.mangaId, imageUrl: t.imageUrl, title: t.title, contentRating: ContentRating.MATURE },
-        );
+        const items: DiscoverSectionItem[] = this.parseLibraryCards(html)
+            .filter((t) => showNsfw || !t.isAdult)
+            .map((t) => {
+                const base = {
+                    mangaId: t.mangaId,
+                    imageUrl: t.imageUrl,
+                    title: t.title,
+                    contentRating: t.isAdult ? ContentRating.ADULT : ContentRating.MATURE,
+                };
+                return isFeatured
+                    ? { type: "featuredCarouselItem" as const, ...base }
+                    : { type: "simpleCarouselItem" as const, ...base };
+            });
 
         return { items, metadata: this.hasNextPage(html) ? { page: page + 1 } : undefined };
     }
