@@ -33,15 +33,21 @@ import {
 
 import * as cheerio from "cheerio";
 
+import { fallbackCover, HostPolicy, HttpStatusError, isCloudflareChallenge, isOk } from "../shared/net";
+
 // manga-oni.com — sitio Laravel en español; las imágenes viven en oni.ntr-files.online
 const WEB_URL = "https://manga-oni.com";
-const FALLBACK_COVER = "https://placehold.co/400x600.png?text=No+Cover";
+const FALLBACK_COVER = fallbackCover("MangaOni");
+// Hosts propios (el sitio y su CDN de imágenes): sólo ellos reciben el referer del sitio.
+const HOSTS = new HostPolicy(["manga-oni.com", "ntr-files.online"]);
+// El bypass de Cloudflare se resuelve en el sitio y su cookie no vale para el CDN, que es
+// otro dominio: sólo un desafío del propio sitio se anuncia como resoluble.
+const SITE_HOSTS = new HostPolicy(["manga-oni.com"]);
 
 // Caché del HTML de la ficha (compartido por getMangaDetails y getChapters)
 const SERIES_CACHE_TTL = 60_000;
 const SERIES_CACHE_MAX = 30;
 const COOKIE_STATE_KEY = "cookie_store_cookies";
-const CLOUDFLARE_RE = /_cf_chl_opt|challenge-platform|cf-turnstile|Just a moment/i;
 
 // Prefijos de tipo válidos en las URLs de serie: /<tipo>/<slug>/
 const TYPE_PREFIXES = ["manga", "manhwa", "manhua", "oneshot", "novela"];
@@ -96,13 +102,6 @@ class MangaOniSettingsForm extends Form {
     }
 }
 
-function header(response: Response, name: string): string {
-    for (const [key, value] of Object.entries(response.headers ?? {})) {
-        if (key.toLowerCase() === name) return (value ?? "").toLowerCase();
-    }
-    return "";
-}
-
 // El WebView del bypass debe usar el mismo user-agent que las peticiones,
 // o la cookie cf_clearance que obtenga no valdrá para ellas.
 let cachedUserAgent = "";
@@ -147,7 +146,8 @@ class MangaOniInterceptor extends PaperbackInterceptor {
         cachedUserAgent = await Application.getDefaultUserAgent();
         request.headers = {
             ...request.headers,
-            referer: `${WEB_URL}/`,
+            // El referer delata qué sitio se lee: no se envía a hosts ajenos.
+            ...(HOSTS.isOwn(request.url) ? { referer: `${WEB_URL}/` } : {}),
             "user-agent": cachedUserAgent,
             accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
         };
@@ -155,12 +155,13 @@ class MangaOniInterceptor extends PaperbackInterceptor {
     }
 
     override async interceptResponse(
-        _request: Request,
+        request: Request,
         response: Response,
         data: ArrayBuffer,
     ): Promise<ArrayBuffer> {
-        // El "managed challenge" se anuncia con esta cabecera (también en imágenes).
-        if (header(response, "cf-mitigated") === "challenge") throw cloudflareError();
+        // El "managed challenge" se anuncia con la cabecera cf-mitigated (también en imágenes).
+        // Sólo en el sitio: el bypass se resuelve allí y no vale para otro dominio.
+        if (SITE_HOSTS.isOwn(request.url) && isCloudflareChallenge(response)) throw cloudflareError();
         return data;
     }
 }
@@ -208,9 +209,10 @@ export class MangaOniExtension implements MangaOniImplementation {
     private async fetchText(url: string): Promise<string> {
         const [response, data] = await Application.scheduleRequest({ url, method: "GET" });
         const body = Application.arrayBufferToUTF8String(data);
-        if (response.status === 503 || response.status === 403 || response.status === 429) {
-            if (CLOUDFLARE_RE.test(body.slice(0, 20_000))) throw cloudflareError();
-            throw new Error(`El sitio rechazó la petición (${response.status}): ${url}`);
+        if (SITE_HOSTS.isOwn(url) && isCloudflareChallenge(response, body)) throw cloudflareError();
+        // Una página de error (404, 5xx...) no es contenido: ni se analiza ni se guarda en caché.
+        if (!isOk(response.status)) {
+            throw new HttpStatusError(response.status, url, `El sitio rechazó la petición (${response.status}): ${url}`);
         }
         return body;
     }
@@ -428,7 +430,7 @@ export class MangaOniExtension implements MangaOniImplementation {
         try {
             names = JSON.parse(listRaw.replace(/&quot;/g, '"'));
         } catch {
-            names = [];
+            throw new Error(`Contenido del capítulo ${chapter.chapterId} con formato inesperado`);
         }
 
         const pages: string[] = [];
@@ -437,6 +439,8 @@ export class MangaOniExtension implements MangaOniImplementation {
                 if (typeof name === "string" && name.length > 0) pages.push(dir + name);
             }
         }
+        // Un capítulo sin páginas se abriría en blanco y sin aviso.
+        if (pages.length === 0) throw new Error(`No se encontraron páginas en el capítulo ${chapter.chapterId}`);
 
         return { id: chapter.chapterId, mangaId: chapter.sourceManga.mangaId, pages };
     }

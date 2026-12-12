@@ -33,11 +33,14 @@ import {
 
 import * as cheerio from "cheerio";
 
+import { fallbackCover, HostPolicy, HttpStatusError, isCloudflareChallenge, isOk } from "../shared/net";
+
 // URLs base
 const WEB_URL = "https://nyxscans.com";
 const API_URL = "https://api.nyxscans.com";
-const FALLBACK_COVER = "https://placehold.co/400x600.png?text=No+Cover";
-const CLOUDFLARE_RE = /_cf_chl_opt|challenge-platform|cf-turnstile|Just a moment/i;
+const FALLBACK_COVER = fallbackCover("NyxScans");
+// Hosts propios: la web, la API (api.) y las imágenes (media., storage.) cuelgan del mismo dominio.
+const HOSTS = new HostPolicy(["nyxscans.com"]);
 const COOKIE_STATE_KEY = "cookie_store_cookies";
 
 // Caché del HTML de /series/{slug} y del home (varias llamadas seguidas lo reutilizan)
@@ -107,13 +110,6 @@ class NyxScansSettingsForm extends Form {
     }
 }
 
-function header(response: Response, name: string): string {
-    for (const [key, value] of Object.entries(response.headers ?? {})) {
-        if (key.toLowerCase() === name) return (value ?? "").toLowerCase();
-    }
-    return "";
-}
-
 // El WebView del bypass debe usar el mismo user-agent que las peticiones,
 // o la cookie cf_clearance que obtenga no valdrá para ellas.
 let cachedUserAgent = "";
@@ -158,8 +154,8 @@ class NyxScansInterceptor extends PaperbackInterceptor {
         cachedUserAgent = await Application.getDefaultUserAgent();
         request.headers = {
             ...request.headers,
-            referer: `${WEB_URL}/`,
-            origin: WEB_URL,
+            // Referer y Origin delatan el sitio: sólo se envían a sus propios hosts.
+            ...(HOSTS.isOwn(request.url) ? { referer: `${WEB_URL}/`, origin: WEB_URL } : {}),
             "user-agent": cachedUserAgent,
             accept: "*/*",
         };
@@ -167,12 +163,13 @@ class NyxScansInterceptor extends PaperbackInterceptor {
     }
 
     override async interceptResponse(
-        _request: Request,
+        request: Request,
         response: Response,
         data: ArrayBuffer,
     ): Promise<ArrayBuffer> {
-        // El "managed challenge" se anuncia con esta cabecera (también en imágenes).
-        if (header(response, "cf-mitigated") === "challenge") throw cloudflareError();
+        // El "managed challenge" se anuncia con la cabecera cf-mitigated (también en imágenes).
+        // Sólo cuenta en hosts propios: el bypass se resuelve contra nyxscans.com.
+        if (HOSTS.isOwn(request.url) && isCloudflareChallenge(response)) throw cloudflareError();
         return data;
     }
 }
@@ -233,10 +230,9 @@ export class NyxScansExtension implements NyxScansImplementation {
     private async fetchText(url: string): Promise<string> {
         const [response, data] = await Application.scheduleRequest({ url, method: "GET" });
         const body = Application.arrayBufferToUTF8String(data);
-        const blocked = response.status === 403 || response.status === 503 || response.status === 429;
-        if (blocked && CLOUDFLARE_RE.test(body.slice(0, 20_000))) throw cloudflareError();
-        if (response.status < 200 || response.status >= 300) {
-            throw new Error(`Nyx Scans request failed (HTTP ${response.status}): ${url}`);
+        if (HOSTS.isOwn(url) && isCloudflareChallenge(response, body)) throw cloudflareError();
+        if (!isOk(response.status)) {
+            throw new HttpStatusError(response.status, url, `Nyx Scans request failed (HTTP ${response.status}): ${url}`);
         }
         return body;
     }
@@ -542,14 +538,9 @@ export class NyxScansExtension implements NyxScansImplementation {
         const chapters: Chapter[] = [];
         const seen = new Set<string>();
 
-        let apiChapters: ApiChapter[] = [];
-        if (postId) {
-            try {
-                apiChapters = await this.fetchApiChapters(postId);
-            } catch {
-                apiChapters = [];
-            }
-        }
+        // Un fallo de la API (Cloudflare, HTTP, JSON inválido) se propaga: lo embebido en
+        // la página es una lista parcial, sin fechas ni marca de bloqueo.
+        const apiChapters: ApiChapter[] = postId ? await this.fetchApiChapters(postId) : [];
 
         for (const ch of apiChapters) {
             const slug = ch.slug;
@@ -567,8 +558,9 @@ export class NyxScansExtension implements NyxScansImplementation {
             });
         }
 
-        // Sin API (o sin id de post) se cae a lo que haya embebido en la página.
-        if (chapters.length === 0) {
+        // Sin id de post, o si la API responde sin capítulos, se cae a lo que haya embebido
+        // en la página. No si la API los devolvió todos bloqueados: saldrían sin esa marca.
+        if (apiChapters.length === 0) {
             for (const ch of this.parsePageChapters(data)) {
                 if (seen.has(ch.slug)) continue;
                 seen.add(ch.slug);
@@ -594,6 +586,10 @@ export class NyxScansExtension implements NyxScansImplementation {
             const src = ($(el).attr("src") || $(el).attr("data-src") || "").trim();
             if (src.startsWith("https://")) pages.push(src);
         });
+        // Un capítulo sin páginas abriría el lector en blanco, sin explicación.
+        if (pages.length === 0) {
+            throw new Error(`Nyx Scans returned no pages for chapter ${chapter.chapterId} (it may be locked).`);
+        }
 
         return { id: chapter.chapterId, mangaId: chapter.sourceManga.mangaId, pages };
     }

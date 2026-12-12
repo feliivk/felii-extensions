@@ -28,11 +28,15 @@ import {
 } from "@paperback/types";
 import * as cheerio from "cheerio";
 
+import { fallbackCover, HostPolicy, HttpStatusError, isCloudflareChallenge, isOk } from "../shared/net";
+
 // rinkocomics.com — WordPress con el tema "ComicWorld" detrás de Cloudflare.
 // Fichas en /comic/<slug>/, capítulos en /chapter/<slug>/, páginas en cdn.rinkocomics.com.
 const WEB_URL = "https://rinkocomics.com";
 const AJAX_URL = `${WEB_URL}/wp-admin/admin-ajax.php`;
-const FALLBACK_COVER = "https://placehold.co/400x600.png?text=No+Cover";
+const FALLBACK_COVER = fallbackCover("RinkoComics");
+// Hosts propios: la web (portadas en /wp-content) y su CDN de páginas (cdn.).
+const HOSTS = new HostPolicy(["rinkocomics.com"]);
 
 const SERIES_CACHE_TTL = 60_000;
 const SERIES_CACHE_MAX = 30;
@@ -64,20 +68,6 @@ interface ListItem {
     title: string;
     imageUrl: string;
     subtitle?: string;
-}
-
-function header(response: Response, name: string): string {
-    for (const [key, value] of Object.entries(response.headers ?? {})) {
-        if (key.toLowerCase() === name) return (value ?? "").toLowerCase();
-    }
-    return "";
-}
-
-// El "managed challenge" de Cloudflare responde 403/503 y anuncia `cf-mitigated: challenge`.
-function isCloudflareResponse(response: Response): boolean {
-    if (header(response, "cf-mitigated") === "challenge") return true;
-    const blocked = response.status === 403 || response.status === 503;
-    return blocked && header(response, "server").includes("cloudflare");
 }
 
 // El WebView del bypass debe usar el mismo user-agent que las peticiones,
@@ -124,18 +114,22 @@ class RinkoComicsInterceptor extends PaperbackInterceptor {
         request.headers = {
             accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
             ...request.headers,
-            referer: `${WEB_URL}/`,
+            // El Referer delata el sitio: sólo se envía a sus propios hosts.
+            ...(HOSTS.isOwn(request.url) ? { referer: `${WEB_URL}/` } : {}),
             "user-agent": cachedUserAgent,
         };
         return request;
     }
 
     override async interceptResponse(
-        _request: Request,
+        request: Request,
         response: Response,
         data: ArrayBuffer,
     ): Promise<ArrayBuffer> {
-        if (isCloudflareResponse(response)) throw cloudflareError();
+        // El "managed challenge" de Cloudflare se anuncia con `cf-mitigated: challenge`.
+        // Un 403/503 cualquiera servido por Cloudflare no lo es, y en un host ajeno
+        // el bypass (que se resuelve contra rinkocomics.com) no arreglaría nada.
+        if (HOSTS.isOwn(request.url) && isCloudflareChallenge(response)) throw cloudflareError();
         return data;
     }
 }
@@ -177,15 +171,10 @@ export class RinkoComicsExtension implements RinkoComicsImplementation {
     private async fetchText(url: string): Promise<string> {
         const [response, data] = await Application.scheduleRequest({ url, method: "GET" });
         const html = Application.arrayBufferToUTF8String(data);
-        if (
-            (response.status === 403 || response.status === 503) &&
-            /_cf_chl_opt|challenge-platform|cf-turnstile|Just a moment/i.test(html)
-        ) {
-            throw cloudflareError();
-        }
-        if (response.status === 404) throw new Error(`No encontrado en Rinko Comics: ${url}`);
-        if (response.status < 200 || response.status >= 300) {
-            throw new Error(`La petición falló (${response.status}): ${url}`);
+        if (HOSTS.isOwn(url) && isCloudflareChallenge(response, html)) throw cloudflareError();
+        if (response.status === 404) throw new HttpStatusError(404, url, `No encontrado en Rinko Comics: ${url}`);
+        if (!isOk(response.status)) {
+            throw new HttpStatusError(response.status, url, `La petición falló (${response.status}): ${url}`);
         }
         return html;
     }
@@ -205,10 +194,12 @@ export class RinkoComicsExtension implements RinkoComicsImplementation {
             },
             body,
         });
-        if (response.status < 200 || response.status >= 300) {
-            throw new Error(`La petición falló (${response.status}): ${url}`);
+        const text = Application.arrayBufferToUTF8String(data);
+        if (HOSTS.isOwn(url) && isCloudflareChallenge(response, text)) throw cloudflareError();
+        if (!isOk(response.status)) {
+            throw new HttpStatusError(response.status, url, `La petición falló (${response.status}): ${url}`);
         }
-        return Application.arrayBufferToUTF8String(data);
+        return text;
     }
 
     private async getSeriesHTML(mangaId: string): Promise<string> {

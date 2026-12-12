@@ -3,7 +3,7 @@ import { ContentRating, ExtensionInfo, SourceIntents } from "@paperback/types";
 export default {
     name: "Rinko Comics",
     description: "Manhwas en inglés de Rinko Comics (rinkocomics.com)",
-    version: "1.0.0",
+    version: "1.0.1",
     icon: "icon.png",
     language: "en",
     contentRating: ContentRating.MATURE,

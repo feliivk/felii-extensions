@@ -3,7 +3,7 @@ import { ContentRating, ExtensionInfo, SourceIntents } from "@paperback/types";
 export default {
     name: "NOVA Novelas Ligeras",
     description: "Novelas ligeras y web en español de NOVA (novelasligeras.net)",
-    version: "1.1.0",
+    version: "1.1.1",
     icon: "icon.png",
     language: "es",
     contentRating: ContentRating.MATURE,

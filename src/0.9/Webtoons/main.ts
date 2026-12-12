@@ -30,13 +30,18 @@ import {
 
 import * as cheerio from "cheerio";
 
+import { fallbackCover, HostPolicy, HttpStatusError, isOk } from "../shared/net";
+
 // Webtoons oficial. La web de escritorio (www) sirve páginas SSR estables y la
 // móvil (m.) expone JSON de búsqueda y episodios. El idioma del catálogo es
 // configurable (ES/EN) — cada idioma tiene sus propios titleNo.
 const WWW_URL = "https://www.webtoons.com";
 const MOBILE_URL = "https://m.webtoons.com";
 const THUMB_HOST = "https://webtoon-phinf.pstatic.net";
-const FALLBACK_COVER = "https://placehold.co/400x600.png?text=No+Cover";
+const FALLBACK_COVER = fallbackCover("Webtoons");
+// Hosts propios: el sitio (www/m) y pstatic.net, el CDN de Naver que sirve sus imágenes.
+// Sólo ellos reciben el referer del sitio.
+const HOSTS = new HostPolicy(["webtoons.com", "pstatic.net"]);
 
 const DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const MOBILE_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1";
@@ -131,8 +136,9 @@ class WebtoonsInterceptor extends PaperbackInterceptor {
         const isMobileApi = request.url.startsWith(MOBILE_URL);
         request.headers = {
             ...request.headers,
-            // Las imágenes de pstatic.net exigen referer de webtoons.com
-            referer: `${WWW_URL}/`,
+            // Las imágenes de pstatic.net exigen referer de webtoons.com;
+            // a hosts ajenos no se envía: delataría qué sitio se lee.
+            ...(HOSTS.isOwn(request.url) ? { referer: `${WWW_URL}/` } : {}),
             "user-agent": isMobileApi ? MOBILE_UA : DESKTOP_UA,
             accept: isMobileApi ? "application/json, text/plain, */*" : "text/html,application/xhtml+xml,*/*;q=0.8",
         };
@@ -176,8 +182,8 @@ export class WebtoonsExtension implements WebtoonsImplementation {
 
     private async fetchText(url: string): Promise<string> {
         const [response, data] = await Application.scheduleRequest({ url, method: "GET" });
-        if (response.status < 200 || response.status >= 400) {
-            throw new Error(`La petición falló (${response.status}): ${url}`);
+        if (!isOk(response.status)) {
+            throw new HttpStatusError(response.status, url, `La petición falló (${response.status}): ${url}`);
         }
         return Application.arrayBufferToUTF8String(data);
     }
@@ -277,6 +283,8 @@ export class WebtoonsExtension implements WebtoonsImplementation {
             const src = ($(el).attr("data-url") || $(el).attr("src") || "").trim();
             if (src.startsWith("https://")) pages.push(src);
         });
+        // Un capítulo sin páginas se abriría en blanco y sin aviso.
+        if (pages.length === 0) throw new Error(`No se encontraron páginas en el capítulo ${chapter.chapterId}`);
 
         return { id: chapter.chapterId, mangaId: chapter.sourceManga.mangaId, pages };
     }

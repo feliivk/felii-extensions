@@ -26,26 +26,22 @@ import {
     Tag,
     TagSection,
 } from "@paperback/types";
+import { fallbackCover, HostPolicy, HttpStatusError, isCloudflareChallenge, isOk } from "../shared/net";
 
 // Asura Scans — Astro/"Toraka" platform. Series/browse pages embed serialized
 // props ("key":[0,value] / [1,[array]]) inside HTML-escaped attributes.
 const WEB_URL = "https://asurascans.com";
-const FALLBACK_COVER = "https://placehold.co/400x600.png?text=No+Cover";
+const FALLBACK_COVER = fallbackCover("AsuraScans");
+// Sitio y CDN de imágenes (cdn.asurascans.com): únicos hosts que reciben el Referer
+// y los únicos cuyo desafío de Cloudflare puede resolver el usuario.
+const HOSTS = new HostPolicy(["asurascans.com"]);
 
 const SERIES_CACHE_TTL = 60_000;
 const SERIES_CACHE_MAX = 30;
 const COOKIE_STATE_KEY = "cookie_store_cookies";
-const CLOUDFLARE_RE = /_cf_chl_opt|challenge-platform|cf-turnstile|Just a moment/i;
 
 interface AsuraMetadata {
     page?: number;
-}
-
-function header(response: Response, name: string): string {
-    for (const [key, value] of Object.entries(response.headers ?? {})) {
-        if (key.toLowerCase() === name) return (value ?? "").toLowerCase();
-    }
-    return "";
 }
 
 // El WebView del bypass debe usar el mismo user-agent que las peticiones,
@@ -92,7 +88,7 @@ class AsuraScansInterceptor extends PaperbackInterceptor {
         cachedUserAgent = await Application.getDefaultUserAgent();
         request.headers = {
             ...request.headers,
-            referer: `${WEB_URL}/`,
+            ...(HOSTS.isOwn(request.url) ? { referer: `${WEB_URL}/` } : {}),
             "user-agent": cachedUserAgent,
             accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         };
@@ -100,12 +96,13 @@ class AsuraScansInterceptor extends PaperbackInterceptor {
     }
 
     override async interceptResponse(
-        _request: Request,
+        request: Request,
         response: Response,
         data: ArrayBuffer,
     ): Promise<ArrayBuffer> {
-        // El "managed challenge" se anuncia con esta cabecera (también en imágenes).
-        if (header(response, "cf-mitigated") === "challenge") throw cloudflareError();
+        // El "managed challenge" se anuncia con la cabecera cf-mitigated (también en imágenes).
+        // El de un host ajeno no se resuelve abriendo asurascans.com: no se reporta.
+        if (HOSTS.isOwn(request.url) && isCloudflareChallenge(response)) throw cloudflareError();
         return data;
     }
 }
@@ -148,11 +145,16 @@ export class AsuraScansExtension implements AsuraScansImplementation {
     private async fetchText(url: string): Promise<string> {
         const [response, data] = await Application.scheduleRequest({ url, method: "GET" });
         const body = Application.arrayBufferToUTF8String(data);
-        if (response.status === 503 || response.status === 403 || response.status === 429) {
-            if (CLOUDFLARE_RE.test(body.slice(0, 20_000))) throw cloudflareError();
-            throw new Error(`Asura Scans rejected the request (HTTP ${response.status})`);
+        if (HOSTS.isOwn(url) && isCloudflareChallenge(response, body)) throw cloudflareError();
+        if (response.status === 404) throw new HttpStatusError(404, url, "Content not found (404)");
+        // Una página de error no es contenido: no debe parsearse ni llegar a la caché
+        if (!isOk(response.status)) {
+            throw new HttpStatusError(
+                response.status,
+                url,
+                `Asura Scans rejected the request (HTTP ${response.status})`,
+            );
         }
-        if (response.status === 404) throw new Error("Content not found (404)");
         // Desescapar comillas para poder extraer los props serializados con regex
         return body.replace(/&quot;/g, '"');
     }
@@ -401,6 +403,7 @@ export class AsuraScansExtension implements AsuraScansImplementation {
                     : "This chapter is premium or locked",
             );
         }
+        if (pages.length === 0) throw new Error("No pages found for this chapter (the site may have changed)");
 
         return { id: chapter.chapterId, mangaId: chapter.sourceManga.mangaId, pages };
     }

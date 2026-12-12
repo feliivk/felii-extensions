@@ -26,13 +26,18 @@ import {
     TagSection,
     ToggleRow,
 } from "@paperback/types";
+import { fallbackCover, HostPolicy, HttpStatusError, isOk } from "../shared/net";
 
 // URLs base
 // El backend dejó de servirse desde Railway (manhwawebbackend-production.up.railway.app)
 // y ahora vive en api.manhwaweb.com. Mismos endpoints y mismo formato de respuesta.
 const API_URL = "https://api.manhwaweb.com";
 const WEB_URL = "https://manhwaweb.com";
-const FALLBACK_COVER = "https://placehold.co/400x600.png?text=No+Cover";
+const FALLBACK_COVER = fallbackCover("ManhwaWeb");
+// Únicos hosts que reciben Referer/Origin: el sitio, su API y el CDN de imágenes.
+// El CDN (img1mw.xyz, img2mw.xyz) exige el Referer y vive en dominios desechables que
+// pueden cambiar, así que además se aprende el host de cada imagen que devuelve la API.
+const HOSTS = new HostPolicy(["manhwaweb.com", "img1mw.xyz", "img2mw.xyz"], "manhwaweb.imageHosts");
 
 const SEE_CACHE_TTL = 60_000;
 const SEE_CACHE_MAX = 50;
@@ -154,8 +159,7 @@ class ManhwaWebInterceptor extends PaperbackInterceptor {
     override async interceptRequest(request: Request): Promise<Request> {
         request.headers = {
             ...request.headers,
-            origin: WEB_URL,
-            referer: `${WEB_URL}/`,
+            ...(HOSTS.isOwn(request.url) ? { origin: WEB_URL, referer: `${WEB_URL}/` } : {}),
             "user-agent": await Application.getDefaultUserAgent(),
             accept: "application/json, text/plain, */*",
             "cache-control": "no-cache",
@@ -202,8 +206,8 @@ export class ManhwaWebExtension implements ManhwaWebImplementation {
 
     private async fetchJson<T = any>(url: string): Promise<T> {
         const [response, data] = await Application.scheduleRequest({ url, method: "GET" });
-        if (response.status < 200 || response.status >= 300) {
-            throw new Error(`La petición falló (${response.status}): ${url}`);
+        if (!isOk(response.status)) {
+            throw new HttpStatusError(response.status, url, `La petición falló (${response.status}): ${url}`);
         }
         return JSON.parse(Application.arrayBufferToUTF8String(data)) as T;
     }
@@ -247,7 +251,9 @@ export class ManhwaWebExtension implements ManhwaWebImplementation {
     }
 
     private pickImage(item: ListItem): string {
-        return item._imagen || item.imagen || item.img || FALLBACK_COVER;
+        const image = item._imagen || item.imagen || item.img || FALLBACK_COVER;
+        HOSTS.learn(image);
+        return image;
     }
 
     // Sin contentRating explícito la app trata el ítem como "Unknown" y difumina
@@ -299,6 +305,7 @@ export class ManhwaWebExtension implements ManhwaWebImplementation {
 
         const title = this.pickTitle(data);
         const image = data._imagen || FALLBACK_COVER;
+        HOSTS.learn(image);
         const synopsis = data._sinopsis || "Sin descripción disponible.";
         const author = this.joinCreators(data.autor) || data._extras?.autores?.join(", ") || undefined;
         const artist = this.joinCreators(data.artista) || undefined;
@@ -395,6 +402,10 @@ export class ManhwaWebExtension implements ManhwaWebImplementation {
         const raw = Array.isArray(data.img) ? data.img : Array.isArray(legacy) ? legacy : [];
         // Solo URLs https: descarta cualquier esquema raro que traiga la API
         const pages = raw.filter((p) => typeof p === "string" && p.startsWith("https://"));
+        if (pages.length === 0) {
+            throw new Error("No se encontraron páginas en este capítulo (puede que el sitio haya cambiado)");
+        }
+        for (const page of pages) HOSTS.learn(page);
 
         return { id: chapter.chapterId, mangaId: chapter.sourceManga.mangaId, pages };
     }

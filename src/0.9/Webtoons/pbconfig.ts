@@ -3,7 +3,7 @@ import { ContentRating, ExtensionInfo, SourceIntents } from "@paperback/types";
 export default {
     name: "Webtoons",
     description: "Webtoons oficial (webtoons.com) — ES/EN configurable en ajustes",
-    version: "1.1.0",
+    version: "1.1.1",
     icon: "icon.png",
     language: "multi",
     contentRating: ContentRating.MATURE,

@@ -31,10 +31,15 @@ import {
     ToggleRow,
 } from "@paperback/types";
 import * as cheerio from "cheerio";
+import { fallbackCover, HostPolicy, HttpStatusError, isCloudflareChallenge, isOk } from "../shared/net";
+import { enforceReaderMarkup, escapeXml, hasReadableContent, toXmlSafe } from "../shared/xml";
 
 const WEB_URL = "https://novelasligeras.net";
 const BASE_PATH = `${WEB_URL}/index.php`;
-const FALLBACK_COVER = "https://placehold.co/400x600.png?text=Sin+Portada";
+const FALLBACK_COVER = fallbackCover("NovelasLigeras");
+
+// Fichas, capítulos e imágenes salen todos del mismo dominio.
+const HOSTS = new HostPolicy(["novelasligeras.net"]);
 
 const PAGE_CACHE_TTL = 300_000; // 5 min — las fichas con cientos de partes pesan ~300 KB
 const PAGE_CACHE_MAX = 8;
@@ -114,21 +119,10 @@ interface NovaMetadata {
     genre?: string;
 }
 
-function header(response: Response, name: string): string {
-    for (const [key, value] of Object.entries(response.headers ?? {})) {
-        if (key.toLowerCase() === name) return (value ?? "").toLowerCase();
-    }
-    return "";
-}
-
-// Detección barata, sin cuerpo: sirve también para las imágenes, que el sitio
-// protege igual que el HTML. El "managed challenge" responde 403 y anuncia
-// `cf-mitigated: challenge`.
-function isCloudflareResponse(response: Response): boolean {
-    if (header(response, "cf-mitigated") === "challenge") return true;
-    const blocked = response.status === 403 || response.status === 503;
-    return blocked && header(response, "server").includes("cloudflare");
-}
+// El desafío del sitio es una página propia de ~300 KB titulada "Ingresando a
+// NOVA...". isCloudflareChallenge busca este marcador sólo al principio del
+// cuerpo, donde va el título.
+const CHALLENGE_MARKERS = /Ingresando a NOVA/i;
 
 function log(message: string): void {
     console.log(`[NovelasLigeras] ${message}`);
@@ -239,7 +233,8 @@ class NovelasLigerasInterceptor extends PaperbackInterceptor {
         cachedUserAgent = await Application.getDefaultUserAgent();
         request.headers = {
             ...request.headers,
-            referer: `${WEB_URL}/`,
+            // El Referer delata qué sitio se lee: sólo viaja a sus propios hosts.
+            ...(HOSTS.isOwn(request.url) ? { referer: `${WEB_URL}/` } : {}),
             "user-agent": cachedUserAgent,
             accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
             "accept-language": "es-ES,es;q=0.9",
@@ -252,7 +247,11 @@ class NovelasLigerasInterceptor extends PaperbackInterceptor {
         response: Response,
         data: ArrayBuffer,
     ): Promise<ArrayBuffer> {
-        if (isCloudflareResponse(response)) {
+        // Detección barata, sin cuerpo: sirve también para las imágenes, que el
+        // sitio protege igual que el HTML. El "managed challenge" responde 403 y
+        // anuncia `cf-mitigated: challenge`; un 403/503 sin esa cabecera, o de
+        // otro host, no es un desafío que el usuario pueda resolver.
+        if (HOSTS.isOwn(request.url) && isCloudflareChallenge(response)) {
             const sent = Object.keys(request.cookies ?? {});
             log(
                 `Cloudflare bloqueó ${request.url} (${response.status}); cookies enviadas: ` +
@@ -301,12 +300,6 @@ export class NovelasLigerasExtension implements NovelasLigerasImplementation {
 
     // ---- Cloudflare ----
 
-    private isCloudflareChallenge(response: Response, body: string): boolean {
-        if (isCloudflareResponse(response)) return true;
-        if (response.status !== 403 && response.status !== 503 && response.status !== 429) return false;
-        return /_cf_chl_opt|challenge-platform|cf-turnstile|Just a moment|Comprobando que eres humano/i.test(body);
-    }
-
     // Se implementa sólo el callback clásico (el que usa la propia capa de
     // compatibilidad 0.8 del toolchain). La variante nueva,
     // cloudflareBypassCompleted, obliga a la app a leer el localStorage del
@@ -327,12 +320,12 @@ export class NovelasLigerasExtension implements NovelasLigerasImplementation {
         const [response, data] = await Application.scheduleRequest({ url, method: "GET" });
         const html = Application.arrayBufferToUTF8String(data);
 
-        if (this.isCloudflareChallenge(response, html)) {
+        if (HOSTS.isOwn(url) && isCloudflareChallenge(response, html, CHALLENGE_MARKERS)) {
             log(`desafío de Cloudflare en ${url} (${response.status})`);
             throw cloudflareError();
         }
-        if (response.status < 200 || response.status >= 300) {
-            throw new Error(`La petición falló (${response.status}): ${url}`);
+        if (!isOk(response.status)) {
+            throw new HttpStatusError(response.status, url, `La petición falló (${response.status}): ${url}`);
         }
         return { html, url: response.url || url };
     }
@@ -516,7 +509,7 @@ export class NovelasLigerasExtension implements NovelasLigerasImplementation {
         try {
             return this.parseGrid(await this.fetchHtml(url), page);
         } catch (error) {
-            if (page > 1 && !(error instanceof CloudflareError) && /\(404\)/.test(String(error))) {
+            if (page > 1 && error instanceof HttpStatusError && error.status === 404) {
                 return { items: [], hasNext: false };
             }
             throw error;
@@ -739,24 +732,6 @@ export class NovelasLigerasExtension implements NovelasLigerasImplementation {
         "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "hr", "ul", "ol", "figure", "p", "img",
     ]);
 
-    private escapeXml(text: string): string {
-        return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-    }
-
-    // El lector parsea el capítulo como XML estricto: una única raíz, etiquetas
-    // vacías autocerradas, sólo las cinco entidades predefinidas y ningún
-    // carácter fuera del rango Char de XML 1.0 (controles C0, U+FFFE/FFFF).
-    private toXmlSafe(html: string): string {
-        return html
-            .replace(/[^\t\n\r -퟿-�\u{10000}-\u{10FFFF}]/gu, "")
-            .replace(/<!--[\s\S]*?-->/g, "")
-            .replace(/&nbsp;/g, "&#160;")
-            .replace(/&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)/g, "&amp;")
-            .replace(/<(br|hr)\s*\/?>/gi, "<$1/>")
-            // Atributos entre comillas: un ">" dentro de alt no cierra la etiqueta.
-            .replace(/<img\b((?:[^>"']|"[^"]*"|'[^']*')*?)\/?>/gi, "<img$1/>");
-    }
-
     private isAdImage(src: string): boolean {
         return /anuncio|suscripci|publicidad|banner|patreon|donac|paypal|discord/i.test(src);
     }
@@ -809,7 +784,9 @@ export class NovelasLigerasExtension implements NovelasLigerasImplementation {
             else node.replaceWith(node.contents());
         });
 
-        $("script, style, noscript, iframe, ins, form, button, input, select, textarea, svg, .adsbygoogle, .sharedaddy, .code-block, .wp-block-buttons, .post-password-form").remove();
+        // <template> va fuera sí o sí: su contenido cuelga de un nodo aparte que
+        // el recorrido de más abajo no visita y saldría sin sanear.
+        $("script, style, noscript, iframe, template, ins, form, button, input, select, textarea, svg, .adsbygoogle, .sharedaddy, .code-block, .wp-block-buttons, .post-password-form").remove();
 
         // Enlaces: los que llevan a la suscripción o a la navegación del sitio
         // sobran en el lector; el resto se desenvuelve para conservar el texto.
@@ -852,7 +829,7 @@ export class NovelasLigerasExtension implements NovelasLigerasImplementation {
                 const isNovelName = !text || text === normalizedTitle || (firstHeading && this.typeMarker.test(raw));
                 firstHeading = false;
                 if (isNovelName) node.remove();
-                else node.replaceWith(`<h2>${this.escapeXml(this.cleanTitle(raw))}</h2>`);
+                else node.replaceWith(`<h2>${escapeXml(this.cleanTitle(raw))}</h2>`);
                 return;
             }
             if (/^h[2-6]$/.test(tag)) firstHeading = false;
@@ -873,7 +850,9 @@ export class NovelasLigerasExtension implements NovelasLigerasImplementation {
         let buffer: string[] = [];
 
         // Espacios, &nbsp; y caracteres de anchura cero no cuentan como contenido;
-        // las imágenes y los separadores <hr> sí, aunque no lleven texto.
+        // las imágenes y los separadores <hr> sí, aunque no lleven texto. Esto decide
+        // si se conserva un bloque; si el capítulo entero tiene algo que leer lo
+        // decide hasReadableContent, para la que un <hr> solo no basta.
         const hasContent = (html: string) =>
             html
                 .replace(/<(?:img|hr)\b[^>]*>/gi, "x")
@@ -908,7 +887,7 @@ export class NovelasLigerasExtension implements NovelasLigerasImplementation {
     }
 
     private noticeHtml(title: string, text: string): string {
-        return `<p><strong>${this.escapeXml(title)}</strong></p><p>${this.escapeXml(text)}</p>`;
+        return `<p><strong>${escapeXml(title)}</strong></p><p>${escapeXml(text)}</p>`;
     }
 
     async getChapterDetails(chapter: Chapter): Promise<ChapterDetails> {
@@ -937,7 +916,8 @@ export class NovelasLigerasExtension implements NovelasLigerasImplementation {
         } else {
             const container = this.pickChapterContainer($);
             body = this.sanitizeChapterHtml($.html(container), novelTitle);
-            if (!body.trim()) {
+            // Se mira lo que de verdad llega al lector, no lo que deja el saneado.
+            if (!hasReadableContent(enforceReaderMarkup(toXmlSafe(body)))) {
                 throw new Error(`El capítulo no tiene contenido legible: ${chapter.chapterId}`);
             }
         }
@@ -948,7 +928,7 @@ export class NovelasLigerasExtension implements NovelasLigerasImplementation {
             type: "html",
             // Raíz única y xmlns de XHTML: sin el namespace el lector no aplica
             // la hoja de estilos de HTML y los <p> se muestran en línea.
-            html: this.toXmlSafe(`<div xmlns="http://www.w3.org/1999/xhtml">${body}</div>`),
+            html: enforceReaderMarkup(toXmlSafe(`<div xmlns="http://www.w3.org/1999/xhtml">${body}</div>`)),
         };
     }
 

@@ -21,9 +21,15 @@ import {
     SourceManga,
 } from "@paperback/types";
 import * as cheerio from "cheerio";
+import { fallbackCover, HostPolicy, HttpStatusError, isOk } from "../shared/net";
+import { enforceReaderMarkup, escapeXml, hasReadableContent, isReaderImageUrl, toXmlSafe } from "../shared/xml";
 
 const WEB_URL = "https://animerikosuper.blogspot.com";
-const FALLBACK_COVER = "https://placehold.co/400x600.png?text=Sin+Portada";
+const FALLBACK_COVER = fallbackCover("Topcur");
+
+// Sólo el blog: blogspot.com es una plataforma compartida, y las imágenes
+// (blogger.googleusercontent.com, *.bp.blogspot.com) cargan sin Referer.
+const HOSTS = new HostPolicy(["animerikosuper.blogspot.com"]);
 
 // El feed de páginas omite ~10 entradas (SSS-Class entre ellas): sólo son
 // alcanzables por URL directa. El catálogo real son estas dos páginas índice
@@ -68,7 +74,8 @@ class TopcurInterceptor extends PaperbackInterceptor {
     override async interceptRequest(request: Request): Promise<Request> {
         request.headers = {
             ...request.headers,
-            referer: `${WEB_URL}/`,
+            // El Referer delata qué sitio se lee: sólo viaja al propio blog.
+            ...(HOSTS.isOwn(request.url) ? { referer: `${WEB_URL}/` } : {}),
             "user-agent": await Application.getDefaultUserAgent(),
         };
         return request;
@@ -120,8 +127,8 @@ export class TopcurExtension implements TopcurImplementation {
     ): Promise<BlogEntry | undefined> {
         const url = `${WEB_URL}/feeds/${kind}/default?alt=json&max-results=1&path=${path}`;
         const [response, data] = await Application.scheduleRequest({ url, method: "GET" });
-        if (response.status < 200 || response.status >= 300) {
-            throw new Error(`La petición falló (${response.status}): ${path}`);
+        if (!isOk(response.status)) {
+            throw new HttpStatusError(response.status, url, `La petición falló (${response.status}): ${path}`);
         }
 
         const json = JSON.parse(Application.arrayBufferToUTF8String(data));
@@ -494,26 +501,12 @@ export class TopcurExtension implements TopcurImplementation {
         "aside", "table", "tbody", "tr", "td", "pre",
     ]);
 
-    private escapeXml(text: string): string {
-        return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-    }
-
-    // El lector de novelas parsea el capítulo como XML estricto, no como HTML:
-    // se queja con "Extra content at the end of the document" ante varias raíces
-    // y aborta con etiquetas vacías sin cerrar o entidades no predefinidas.
-    private toXmlSafe(html: string): string {
-        return html
-            // XML sólo predefine amp/lt/gt/quot/apos; &nbsp; rompe el parseo.
-            .replace(/&nbsp;/g, "&#160;")
-            .replace(/&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)/g, "&amp;")
-            .replace(/<(br|hr)\s*\/?>/gi, "<$1/>")
-            .replace(/<img\b([^>]*?)\/?>/gi, "<img$1/>");
-    }
-
     private sanitizeChapterHtml(html: string): string {
         const $ = cheerio.load(html);
 
-        $("script, style, noscript, iframe, ins, form, button, svg").remove();
+        // <template> va fuera sí o sí: su contenido cuelga de un nodo aparte que
+        // el recorrido de más abajo no visita y saldría sin sanear.
+        $("script, style, noscript, iframe, template, ins, form, button, svg").remove();
 
         // Los enlaces de navegación (anterior/siguiente/índice) no sirven dentro
         // del lector; el resto se desenvuelve para conservar el texto.
@@ -536,11 +529,19 @@ export class TopcurExtension implements TopcurImplementation {
                 // del propio Blogger); data:, http: y demás esquemas se descartan.
                 let src = (node.attr("src") ?? "").trim();
                 if (src.startsWith("//")) src = "https:" + src;
-                if (!src.startsWith("https://")) {
+                // Un espacio o un apóstrofo tras el host de una URL escrita a mano no pasan
+                // la barrera final: se codifican en vez de perder la imagen.
+                src = src.replace(
+                    /^(https:\/\/[^/?#]*)([\s\S]*)$/,
+                    (_match, origin: string, rest: string) => origin + rest.replace(/ /g, "%20").replace(/'/g, "%27"),
+                );
+                // Una URL sin host no carga nada, y una URL o un alt con <, > o comillas
+                // romperían el XML del lector.
+                if (!isReaderImageUrl(src)) {
                     node.remove();
                     return;
                 }
-                const alt = node.attr("alt");
+                const alt = (node.attr("alt") ?? "").replace(/[<>"]/g, "");
                 for (const name of Object.keys(node.attr() ?? {})) node.removeAttr(name);
                 node.attr("src", src);
                 if (alt) node.attr("alt", alt);
@@ -608,7 +609,14 @@ export class TopcurExtension implements TopcurImplementation {
         if (!entry) throw new Error(`No se encontró el capítulo: ${chapter.chapterId}`);
 
         const body = this.sanitizeChapterHtml(entry.content);
-        const heading = entry.title ? `<h2>${this.escapeXml(entry.title)}</h2>` : "";
+        // Sin texto ni imágenes no hay nada que leer: mejor un error claro que
+        // un capítulo en blanco con sólo el título. Se mira lo que de verdad llega
+        // al lector.
+        if (!hasReadableContent(enforceReaderMarkup(toXmlSafe(body)))) {
+            throw new Error(`El capítulo no tiene contenido legible: ${chapter.chapterId}`);
+        }
+
+        const heading = entry.title ? `<h2>${escapeXml(entry.title)}</h2>` : "";
 
         return {
             id: chapter.chapterId,
@@ -618,8 +626,8 @@ export class TopcurExtension implements TopcurImplementation {
             // Y el xmlns no es decorativo: el lector parsea esto como XML, y sin
             // declarar XHTML no aplica la hoja de estilos de HTML, así que <p>
             // computa display:inline y el capítulo sale como un muro de texto.
-            html: this.toXmlSafe(
-                `<div xmlns="http://www.w3.org/1999/xhtml">${heading}\n${body}</div>`,
+            html: enforceReaderMarkup(
+                toXmlSafe(`<div xmlns="http://www.w3.org/1999/xhtml">${heading}\n${body}</div>`),
             ),
         };
     }

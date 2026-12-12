@@ -22,13 +22,17 @@ import {
     Tag,
     TagSection,
 } from "@paperback/types";
+import { fallbackCover, HostPolicy, HttpStatusError, isOk } from "../shared/net";
 
 // URLs base — frontend Nuxt con su API en el mismo origen.
 // Nov 2026: panel.olympusxyz.com dejó de existir (NXDOMAIN); los capítulos
 // se sirven ahora desde /api/series/<slug>/chapters del propio sitio.
 const WEB_URL = "https://olympusxyz.com";
 const API_URL = `${WEB_URL}/api`;
-const FALLBACK_COVER = "https://placehold.co/400x600.png?text=No+Cover";
+const FALLBACK_COVER = fallbackCover("Olympus");
+// Sitio/API y CDN de portadas y páginas (img.imolbl1.site): únicos hosts que
+// reciben Referer/Origin.
+const HOSTS = new HostPolicy(["olympusxyz.com", "imolbl1.site"]);
 
 // Caché del catálogo completo (/api/series/list, ~850 items) para búsqueda client-side
 const LIST_CACHE_TTL = 300_000; // 5 min
@@ -43,8 +47,7 @@ class OlympusInterceptor extends PaperbackInterceptor {
     override async interceptRequest(request: Request): Promise<Request> {
         request.headers = {
             ...request.headers,
-            referer: `${WEB_URL}/`,
-            origin: WEB_URL,
+            ...(HOSTS.isOwn(request.url) ? { referer: `${WEB_URL}/`, origin: WEB_URL } : {}),
             "user-agent": await Application.getDefaultUserAgent(),
             accept: "application/json, text/plain, */*",
         };
@@ -89,8 +92,8 @@ export class OlympusExtension implements OlympusImplementation {
 
     private async fetchJson<T = any>(url: string): Promise<T> {
         const [response, data] = await Application.scheduleRequest({ url, method: "GET" });
-        if (response.status < 200 || response.status >= 300) {
-            throw new Error(`La petición falló (${response.status}): ${url}`);
+        if (!isOk(response.status)) {
+            throw new HttpStatusError(response.status, url, `La petición falló (${response.status}): ${url}`);
         }
         return JSON.parse(Application.arrayBufferToUTF8String(data)) as T;
     }
@@ -234,6 +237,9 @@ export class OlympusExtension implements OlympusImplementation {
         const pages = raw
             .filter((p) => typeof p === "string" && p.startsWith("https://"))
             .map((p) => encodeURI(p));
+        if (pages.length === 0) {
+            throw new Error("No se encontraron páginas en este capítulo (puede que el sitio haya cambiado)");
+        }
 
         return { id: chapter.chapterId, mangaId: chapter.sourceManga.mangaId, pages };
     }

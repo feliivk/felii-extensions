@@ -33,15 +33,19 @@ import {
 
 import * as cheerio from "cheerio";
 
+import { fallbackCover, HostPolicy, HttpStatusError, isCloudflareChallenge, isOk } from "../shared/net";
+
 // URLs base — zonatmo.org (renacimiento del ZonaTMO/TMO original, misma estructura Laravel)
 const WEB_URL = "https://zonatmo.org";
-const FALLBACK_COVER = "https://placehold.co/400x600.png?text=No+Cover";
+const FALLBACK_COVER = fallbackCover("ZonaTMO");
+// Hosts propios (el sitio y sus subdominios storage/storage2 de imágenes): sólo ellos reciben
+// el referer del sitio y sólo sus respuestas pueden contar como desafío de Cloudflare.
+const HOSTS = new HostPolicy(["zonatmo.org"]);
 
 // Caché del HTML de /library/{id} (compartido por getMangaDetails y getChapters)
 const SERIES_CACHE_TTL = 60_000;
 const SERIES_CACHE_MAX = 30;
 const COOKIE_STATE_KEY = "cookie_store_cookies";
-const CLOUDFLARE_RE = /_cf_chl_opt|challenge-platform|cf-turnstile|Just a moment/i;
 // Género "+18" de la biblioteca: excluirlo en el servidor deja las páginas casi completas
 // cuando el ajuste +18 está apagado (el resto se descarta por la insignia de la card).
 const ADULT_GENRE_PARAM = "&exclude_genders%5B%5D=27";
@@ -96,13 +100,6 @@ class ZonaTMOSettingsForm extends Form {
     }
 }
 
-function header(response: Response, name: string): string {
-    for (const [key, value] of Object.entries(response.headers ?? {})) {
-        if (key.toLowerCase() === name) return (value ?? "").toLowerCase();
-    }
-    return "";
-}
-
 // El WebView del bypass debe usar el mismo user-agent que las peticiones,
 // o la cookie cf_clearance que obtenga no valdrá para ellas.
 let cachedUserAgent = "";
@@ -147,7 +144,8 @@ class ZonaTMOInterceptor extends PaperbackInterceptor {
         cachedUserAgent = await Application.getDefaultUserAgent();
         request.headers = {
             ...request.headers,
-            referer: `${WEB_URL}/`,
+            // El referer delata qué sitio se lee: no se envía a hosts ajenos.
+            ...(HOSTS.isOwn(request.url) ? { referer: `${WEB_URL}/` } : {}),
             "user-agent": cachedUserAgent,
             accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
         };
@@ -155,12 +153,13 @@ class ZonaTMOInterceptor extends PaperbackInterceptor {
     }
 
     override async interceptResponse(
-        _request: Request,
+        request: Request,
         response: Response,
         data: ArrayBuffer,
     ): Promise<ArrayBuffer> {
-        // El "managed challenge" se anuncia con esta cabecera (también en imágenes).
-        if (header(response, "cf-mitigated") === "challenge") throw cloudflareError();
+        // El "managed challenge" se anuncia con la cabecera cf-mitigated (también en imágenes).
+        // Sólo en hosts propios: el bypass se resuelve en el sitio y no vale para un host ajeno.
+        if (HOSTS.isOwn(request.url) && isCloudflareChallenge(response)) throw cloudflareError();
         return data;
     }
 }
@@ -208,9 +207,10 @@ export class ZonaTMOExtension implements ZonaTMOImplementation {
     private async fetchText(url: string): Promise<string> {
         const [response, data] = await Application.scheduleRequest({ url, method: "GET" });
         const body = Application.arrayBufferToUTF8String(data);
-        if (response.status === 503 || response.status === 403 || response.status === 429) {
-            if (CLOUDFLARE_RE.test(body.slice(0, 20_000))) throw cloudflareError();
-            throw new Error(`El sitio rechazó la petición (${response.status}): ${url}`);
+        if (HOSTS.isOwn(url) && isCloudflareChallenge(response, body)) throw cloudflareError();
+        // Una página de error (404, 5xx...) no es contenido: ni se analiza ni se guarda en caché.
+        if (!isOk(response.status)) {
+            throw new HttpStatusError(response.status, url, `El sitio rechazó la petición (${response.status}): ${url}`);
         }
         return body;
     }
@@ -462,6 +462,8 @@ export class ZonaTMOExtension implements ZonaTMOImplementation {
                 if (src.startsWith("https://")) pages.push(src);
             });
         }
+        // Un capítulo sin páginas se abriría en blanco y sin aviso.
+        if (pages.length === 0) throw new Error(`No se encontraron páginas en el capítulo ${chapter.chapterId}`);
 
         return { id: chapter.chapterId, mangaId: chapter.sourceManga.mangaId, pages };
     }

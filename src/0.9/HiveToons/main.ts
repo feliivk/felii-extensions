@@ -29,11 +29,15 @@ import {
 
 import * as cheerio from "cheerio";
 
+import { fallbackCover, HostPolicy, HttpStatusError, isCloudflareChallenge, isOk } from "../shared/net";
+
 // URLs base
 const WEB_URL = "https://hivetoons.org";
 const API_URL = "https://api.hivetoons.org";
 const STORAGE_HOST = "storage.hivetoon.com";
-const FALLBACK_COVER = "https://placehold.co/400x600.png?text=No+Cover";
+const FALLBACK_COVER = fallbackCover("HiveToons");
+// Hosts propios (web, API y CDN de imágenes): los únicos que reciben referer/origin.
+const HOSTS = new HostPolicy(["hivetoons.org", "hivetoon.com"]);
 
 // Caché del HTML de /series/{slug} y del home (varias llamadas seguidas lo reutilizan)
 const PAGE_CACHE_TTL = 60_000;
@@ -104,10 +108,11 @@ class HiveToonsSettingsForm extends Form {
 
 class HiveToonsInterceptor extends PaperbackInterceptor {
     override async interceptRequest(request: Request): Promise<Request> {
+        // A un host ajeno no se le dice desde qué sitio llega la petición.
+        const siteHeaders: Record<string, string> = HOSTS.isOwn(request.url) ? { referer: `${WEB_URL}/`, origin: WEB_URL } : {};
         request.headers = {
             ...request.headers,
-            referer: `${WEB_URL}/`,
-            origin: WEB_URL,
+            ...siteHeaders,
             "user-agent": await Application.getDefaultUserAgent(),
             accept: "*/*",
         };
@@ -165,8 +170,16 @@ export class HiveToonsExtension implements HiveToonsImplementation {
     // ---- fetch helpers ----
 
     private async fetchText(url: string): Promise<string> {
-        const [, data] = await Application.scheduleRequest({ url, method: "GET" });
-        return Application.arrayBufferToUTF8String(data);
+        const [response, data] = await Application.scheduleRequest({ url, method: "GET" });
+        const body = Application.arrayBufferToUTF8String(data);
+        // La fuente no ofrece el bypass de Cloudflare: el desafío sólo cambia el mensaje.
+        if (HOSTS.isOwn(url) && isCloudflareChallenge(response, body)) {
+            throw new HttpStatusError(response.status, url, `Cloudflare is blocking HiveToons (HTTP ${response.status}): ${url}`);
+        }
+        if (!isOk(response.status)) {
+            throw new HttpStatusError(response.status, url, `HiveToons request failed (HTTP ${response.status}): ${url}`);
+        }
+        return body;
     }
 
     private async fetchJson<T>(url: string): Promise<T> {
@@ -454,14 +467,8 @@ export class HiveToonsExtension implements HiveToonsImplementation {
         const chapters: Chapter[] = [];
         const seen = new Set<string>();
 
-        let apiChapters: ApiChapter[] = [];
-        if (postId) {
-            try {
-                apiChapters = await this.fetchApiChapters(postId);
-            } catch {
-                apiChapters = [];
-            }
-        }
+        // Un fallo de la API se propaga: lo embebido en la página es parcial y no trae fechas.
+        const apiChapters: ApiChapter[] = postId ? await this.fetchApiChapters(postId) : [];
 
         for (const ch of apiChapters) {
             const slug = ch.slug;
@@ -479,8 +486,8 @@ export class HiveToonsExtension implements HiveToonsImplementation {
             });
         }
 
-        // Sin API (o sin id de post) se cae a lo que haya embebido en la página.
-        if (chapters.length === 0) {
+        // Sin id de post, o si la API no devolvió ninguno, se cae a lo que haya embebido en la página.
+        if (apiChapters.length === 0) {
             for (const ch of this.parsePageChapters(data)) {
                 if (seen.has(ch.slug)) continue;
                 seen.add(ch.slug);
@@ -506,6 +513,10 @@ export class HiveToonsExtension implements HiveToonsImplementation {
             const src = ($(el).attr("src") || $(el).attr("data-src") || "").trim();
             if (src.startsWith("https://")) pages.push(src);
         });
+        // Un capítulo sin páginas se abriría en blanco: mejor un error que lo explique.
+        if (pages.length === 0) {
+            throw new Error(`HiveToons: no pages found for chapter ${chapter.chapterId} (it may be locked or the reader layout changed)`);
+        }
 
         return { id: chapter.chapterId, mangaId: chapter.sourceManga.mangaId, pages };
     }
