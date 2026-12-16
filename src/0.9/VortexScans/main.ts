@@ -29,7 +29,8 @@ import {
 
 import * as cheerio from "cheerio";
 
-import { fallbackCover, HostPolicy, HttpStatusError, isCloudflareChallenge, isOk } from "../shared/net";
+import { fallbackCover, headerOf, HostPolicy, HttpStatusError, isCloudflareChallenge, isOk } from "../shared/net";
+import { isRedirectLoopError, ShieldCookies } from "../shared/shield";
 
 // URLs base
 const WEB_URL = "https://vortexscans.org";
@@ -37,6 +38,10 @@ const API_URL = "https://api.vortexscans.org";
 const FALLBACK_COVER = fallbackCover("VortexScans");
 // Hosts propios (web, API y CDN de imágenes): los únicos que reciben referer/origin.
 const HOSTS = new HostPolicy(["vortexscans.org"]);
+// Cookies del escudo anti-bots del sitio (vShield), ver shared/shield.ts.
+const SHIELD = new ShieldCookies(HOSTS);
+// Reintentos de una petición frenada por el escudo o por un 429.
+const MAX_ATTEMPTS = 3;
 
 // Caché del HTML de /series/{slug} y del home (varias llamadas seguidas lo reutilizan)
 const PAGE_CACHE_TTL = 60_000;
@@ -115,15 +120,27 @@ class VortexScansInterceptor extends PaperbackInterceptor {
             "user-agent": await Application.getDefaultUserAgent(),
             accept: "*/*",
         };
-        return request;
+        // La cookie del escudo va ligada al User-Agent: se añade después de fijarlo.
+        return SHIELD.apply(request);
     }
 
     override async interceptResponse(
-        _request: Request,
-        _response: Response,
+        request: Request,
+        response: Response,
         data: ArrayBuffer,
     ): Promise<ArrayBuffer> {
+        SHIELD.onResponse(request, response);
         return data;
+    }
+}
+
+const SOURCE_NAME = "VortexScans";
+
+async function pause(seconds: number): Promise<void> {
+    try {
+        await Application.sleep(seconds);
+    } catch {
+        // Sin sleep en el runtime se reintenta en seguida.
     }
 }
 
@@ -160,6 +177,21 @@ export class VortexScansExtension implements VortexScansImplementation {
     async initialise(): Promise<void> {
         this.requestManager.registerInterceptor();
         this.globalRateLimiter.registerInterceptor();
+        // El escudo responde 307 a la misma URL con una cookie nueva: hay que reenviarla
+        // al seguir la redirección. Si la app no admite el manejador, fetchText reintenta.
+        try {
+            Application.setRedirectHandler(
+                Application.Selector(this as VortexScansExtension, "handleRedirect"),
+            );
+        } catch {
+            // Sin manejador: queda el reintento con la cookie guardada por interceptResponse.
+        }
+    }
+
+    async handleRedirect(proposedRequest: Request, redirectedResponse: Response): Promise<Request | undefined> {
+        if (!SHIELD.onRedirect(proposedRequest, redirectedResponse)) return undefined;
+        // La petición redirigida no pasa por los interceptores: mismas cabeceras y la cookie nueva.
+        return this.requestManager.interceptRequest(proposedRequest);
     }
 
     async getSettingsForm(): Promise<Form> {
@@ -169,7 +201,51 @@ export class VortexScansExtension implements VortexScansImplementation {
     // ---- fetch helpers ----
 
     private async fetchText(url: string): Promise<string> {
-        const [response, data] = await Application.scheduleRequest({ url, method: "GET" });
+        for (let attempt = 1; ; attempt++) {
+            const last = attempt >= MAX_ATTEMPTS;
+            let response: Response;
+            let data: ArrayBuffer;
+            try {
+                [response, data] = await Application.scheduleRequest({ url, method: "GET" });
+            } catch (error) {
+                // Bucle de redirecciones del escudo: la cookie de la última ronda ya quedó
+                // guardada, así que el siguiente intento suele pasar.
+                if (!isRedirectLoopError(error)) throw error;
+                if (!last) {
+                    await pause(attempt);
+                    continue;
+                }
+                throw new Error(
+                    `${SOURCE_NAME}'s anti-bot shield keeps redirecting this request; try again in a moment: ${url}`,
+                );
+            }
+
+            // Redirección del escudo cortada por handleRedirect: reintento con la cookie nueva.
+            if (HOSTS.isOwn(url) && SHIELD.isShieldResponse(response)) {
+                SHIELD.capture(response, url);
+                if (!last) {
+                    await pause(attempt);
+                    continue;
+                }
+                throw new HttpStatusError(
+                    response.status,
+                    url,
+                    `${SOURCE_NAME}'s anti-bot shield keeps redirecting this request (HTTP ${response.status}); try again in a moment: ${url}`,
+                );
+            }
+
+            // Límite de peticiones: se espera lo que pida el sitio (con tope) y se reintenta.
+            if (response.status === 429 && !last) {
+                const retryAfter = parseInt(headerOf(response, "retry-after"), 10);
+                await pause(Number.isFinite(retryAfter) ? Math.min(Math.max(retryAfter, 1), 10) : attempt * 2);
+                continue;
+            }
+
+            return this.readBody(url, response, data);
+        }
+    }
+
+    private readBody(url: string, response: Response, data: ArrayBuffer): string {
         const body = Application.arrayBufferToUTF8String(data);
         // La fuente no ofrece el bypass de Cloudflare: el desafío sólo cambia el mensaje.
         if (HOSTS.isOwn(url) && isCloudflareChallenge(response, body)) {
