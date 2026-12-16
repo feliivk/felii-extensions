@@ -30,7 +30,7 @@ import {
 import * as cheerio from "cheerio";
 
 import { fallbackCover, headerOf, HostPolicy, HttpStatusError, isCloudflareChallenge, isOk } from "../shared/net";
-import { isRedirectLoopError, ShieldCookies } from "../shared/shield";
+import { isRedirectLoopError, isShieldCookieRequired, ShieldCookies } from "../shared/shield";
 
 // URLs base
 const WEB_URL = "https://hivetoons.org";
@@ -235,6 +235,15 @@ export class HiveToonsExtension implements HiveToonsImplementation {
                 );
             }
 
+            // La API exige la cookie del escudo (403 vshield_cookie_required) pero no la entrega:
+            // la pone el sitio en una página no cacheada, con Domain válido también para la API.
+            if (!last && HOSTS.isOwn(url) && response.status === 403) {
+                if (isShieldCookieRequired(response, Application.arrayBufferToUTF8String(data))) {
+                    await this.primeShieldCookie();
+                    continue;
+                }
+            }
+
             // Límite de peticiones: se espera lo que pida el sitio (con tope) y se reintenta.
             if (response.status === 429 && !last) {
                 const retryAfter = parseInt(headerOf(response, "retry-after"), 10);
@@ -246,8 +255,25 @@ export class HiveToonsExtension implements HiveToonsImplementation {
         }
     }
 
+    // Pide una página del sitio que no sale de su caché (lleva un parámetro único), para que el
+    // escudo responda con su 307 y su cookie; handleRedirect la guarda y sigue la redirección.
+    private async primeShieldCookie(): Promise<void> {
+        try {
+            await Application.scheduleRequest({ url: `${WEB_URL}/?_vs=${Date.now()}`, method: "GET" });
+        } catch {
+            // El reintento de la petición original dará el error si sigue sin cookie.
+        }
+    }
+
     private readBody(url: string, response: Response, data: ArrayBuffer): string {
         const body = Application.arrayBufferToUTF8String(data);
+        if (HOSTS.isOwn(url) && isShieldCookieRequired(response, body)) {
+            throw new HttpStatusError(
+                response.status,
+                url,
+                `${SOURCE_NAME}'s API requires the site's anti-bot cookie and it could not be obtained; try again in a moment: ${url}`,
+            );
+        }
         // La fuente no ofrece el bypass de Cloudflare: el desafío sólo cambia el mensaje.
         if (HOSTS.isOwn(url) && isCloudflareChallenge(response, body)) {
             throw new HttpStatusError(response.status, url, `Cloudflare is blocking HiveToons (HTTP ${response.status}): ${url}`);
