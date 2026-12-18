@@ -29,8 +29,8 @@ import {
 
 import * as cheerio from "cheerio";
 
-import { fallbackCover, headerOf, HostPolicy, HttpStatusError, isCloudflareChallenge, isOk } from "../shared/net";
-import { isRedirectLoopError, isShieldCookieRequired, ShieldCookies } from "../shared/shield";
+import { fallbackCover, HostPolicy, HttpStatusError, isCloudflareChallenge, isOk } from "../shared/net";
+import { ShieldCookies, siteRequestHeaders } from "../shared/shield";
 
 // URLs base
 const WEB_URL = "https://hivetoons.org";
@@ -39,10 +39,9 @@ const STORAGE_HOST = "storage.hivetoon.com";
 const FALLBACK_COVER = fallbackCover("HiveToons");
 // Hosts propios (web, API y CDN de imágenes): los únicos que reciben referer/origin.
 const HOSTS = new HostPolicy(["hivetoons.org", "hivetoon.com"]);
-// Cookies del escudo anti-bots del sitio (vShield), ver shared/shield.ts.
-const SHIELD = new ShieldCookies(HOSTS);
-// Reintentos de una petición frenada por el escudo o por un 429.
-const MAX_ATTEMPTS = 3;
+// Escudo anti-bots del sitio (vShield): cookies y reintentos, ver shared/shield.ts.
+// La cookie se pide con una URL ligera del sitio que el escudo también cubre.
+const SHIELD = new ShieldCookies(HOSTS, { source: "HiveToons", primeUrl: `${WEB_URL}/robots.txt` });
 
 // Caché del HTML de /series/{slug} y del home (varias llamadas seguidas lo reutilizan)
 const PAGE_CACHE_TTL = 60_000;
@@ -113,15 +112,15 @@ class HiveToonsSettingsForm extends Form {
 
 class HiveToonsInterceptor extends PaperbackInterceptor {
     override async interceptRequest(request: Request): Promise<Request> {
-        // A un host ajeno no se le dice desde qué sitio llega la petición.
-        const siteHeaders: Record<string, string> = HOSTS.isOwn(request.url) ? { referer: `${WEB_URL}/`, origin: WEB_URL } : {};
-        request.headers = {
-            ...request.headers,
-            ...siteHeaders,
-            "user-agent": await Application.getDefaultUserAgent(),
-            accept: "*/*",
-        };
-        // La cookie del escudo va ligada al User-Agent: se añade después de fijarlo.
+        // A un host ajeno no se le dice desde qué sitio llega la petición, tampoco cuando es
+        // el destino de una redirección (que hereda las cabeceras de la petición original).
+        request.headers = siteRequestHeaders(
+            request,
+            HOSTS.isOwn(request.url),
+            { referer: `${WEB_URL}/`, origin: WEB_URL },
+            { "user-agent": await Application.getDefaultUserAgent(), accept: "*/*" },
+        );
+        // Añade la cookie del escudo a los hosts propios y se la quita a los ajenos.
         return SHIELD.apply(request);
     }
 
@@ -132,16 +131,6 @@ class HiveToonsInterceptor extends PaperbackInterceptor {
     ): Promise<ArrayBuffer> {
         SHIELD.onResponse(request, response);
         return data;
-    }
-}
-
-const SOURCE_NAME = "HiveToons";
-
-async function pause(seconds: number): Promise<void> {
-    try {
-        await Application.sleep(seconds);
-    } catch {
-        // Sin sleep en el runtime se reintenta en seguida.
     }
 }
 
@@ -174,18 +163,20 @@ export class HiveToonsExtension implements HiveToonsImplementation {
     });
 
     private pageCache = new Map<string, { data: string; expiry: number }>();
+    // Descargas de página en curso: varias secciones del home se piden a la vez.
+    private pagePending = new Map<string, Promise<string>>();
 
     async initialise(): Promise<void> {
         this.requestManager.registerInterceptor();
         this.globalRateLimiter.registerInterceptor();
         // El escudo responde 307 a la misma URL con una cookie nueva: hay que reenviarla
-        // al seguir la redirección. Si la app no admite el manejador, fetchText reintenta.
+        // al seguir la redirección. Si la app no admite el manejador, SHIELD.fetch lo dice.
         try {
             Application.setRedirectHandler(
                 Application.Selector(this as HiveToonsExtension, "handleRedirect"),
             );
         } catch {
-            // Sin manejador: queda el reintento con la cookie guardada por interceptResponse.
+            // Sin manejador las páginas en caché siguen cargando; el resto da un error claro.
         }
     }
 
@@ -201,79 +192,10 @@ export class HiveToonsExtension implements HiveToonsImplementation {
 
     // ---- fetch helpers ----
 
+    // El escudo (redirecciones, cookie de la API, 429) lo resuelve SHIELD.fetch con reintentos acotados.
     private async fetchText(url: string): Promise<string> {
-        for (let attempt = 1; ; attempt++) {
-            const last = attempt >= MAX_ATTEMPTS;
-            let response: Response;
-            let data: ArrayBuffer;
-            try {
-                [response, data] = await Application.scheduleRequest({ url, method: "GET" });
-            } catch (error) {
-                // Bucle de redirecciones del escudo: la cookie de la última ronda ya quedó
-                // guardada, así que el siguiente intento suele pasar.
-                if (!isRedirectLoopError(error)) throw error;
-                if (!last) {
-                    await pause(attempt);
-                    continue;
-                }
-                throw new Error(
-                    `${SOURCE_NAME}'s anti-bot shield keeps redirecting this request; try again in a moment: ${url}`,
-                );
-            }
-
-            // Redirección del escudo cortada por handleRedirect: reintento con la cookie nueva.
-            if (HOSTS.isOwn(url) && SHIELD.isShieldResponse(response)) {
-                SHIELD.capture(response, url);
-                if (!last) {
-                    await pause(attempt);
-                    continue;
-                }
-                throw new HttpStatusError(
-                    response.status,
-                    url,
-                    `${SOURCE_NAME}'s anti-bot shield keeps redirecting this request (HTTP ${response.status}); try again in a moment: ${url}`,
-                );
-            }
-
-            // La API exige la cookie del escudo (403 vshield_cookie_required) pero no la entrega:
-            // la pone el sitio en una página no cacheada, con Domain válido también para la API.
-            if (!last && HOSTS.isOwn(url) && response.status === 403) {
-                if (isShieldCookieRequired(response, Application.arrayBufferToUTF8String(data))) {
-                    await this.primeShieldCookie();
-                    continue;
-                }
-            }
-
-            // Límite de peticiones: se espera lo que pida el sitio (con tope) y se reintenta.
-            if (response.status === 429 && !last) {
-                const retryAfter = parseInt(headerOf(response, "retry-after"), 10);
-                await pause(Number.isFinite(retryAfter) ? Math.min(Math.max(retryAfter, 1), 10) : attempt * 2);
-                continue;
-            }
-
-            return this.readBody(url, response, data);
-        }
-    }
-
-    // Pide una página del sitio que no sale de su caché (lleva un parámetro único), para que el
-    // escudo responda con su 307 y su cookie; handleRedirect la guarda y sigue la redirección.
-    private async primeShieldCookie(): Promise<void> {
-        try {
-            await Application.scheduleRequest({ url: `${WEB_URL}/?_vs=${Date.now()}`, method: "GET" });
-        } catch {
-            // El reintento de la petición original dará el error si sigue sin cookie.
-        }
-    }
-
-    private readBody(url: string, response: Response, data: ArrayBuffer): string {
+        const [response, data] = await SHIELD.fetch(url);
         const body = Application.arrayBufferToUTF8String(data);
-        if (HOSTS.isOwn(url) && isShieldCookieRequired(response, body)) {
-            throw new HttpStatusError(
-                response.status,
-                url,
-                `${SOURCE_NAME}'s API requires the site's anti-bot cookie and it could not be obtained; try again in a moment: ${url}`,
-            );
-        }
         // La fuente no ofrece el bypass de Cloudflare: el desafío sólo cambia el mensaje.
         if (HOSTS.isOwn(url) && isCloudflareChallenge(response, body)) {
             throw new HttpStatusError(response.status, url, `Cloudflare is blocking HiveToons (HTTP ${response.status}): ${url}`);
@@ -290,13 +212,23 @@ export class HiveToonsExtension implements HiveToonsImplementation {
 
     // HTML de una página con el estado embebido ya normalizado (ver stripRefs).
     private async getPageState(path: string): Promise<string> {
-        const now = Date.now();
         const cached = this.pageCache.get(path);
-        if (cached && cached.expiry > now) return cached.data;
+        if (cached && cached.expiry > Date.now()) return cached.data;
 
+        // Quien pide la misma página mientras se descarga espera esa descarga: una ráfaga
+        // de peticiones iguales es justo lo que el escudo del sitio castiga con un 429.
+        let pending = this.pagePending.get(path);
+        if (!pending) {
+            pending = this.loadPageState(path).finally(() => this.pagePending.delete(path));
+            this.pagePending.set(path, pending);
+        }
+        return pending;
+    }
+
+    private async loadPageState(path: string): Promise<string> {
         const data = this.stripRefs(await this.fetchText(`${WEB_URL}${path}`));
         if (this.pageCache.size >= PAGE_CACHE_MAX) this.pageCache.clear();
-        this.pageCache.set(path, { data, expiry: now + PAGE_CACHE_TTL });
+        this.pageCache.set(path, { data, expiry: Date.now() + PAGE_CACHE_TTL });
         return data;
     }
 
