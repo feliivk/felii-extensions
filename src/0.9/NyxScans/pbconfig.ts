@@ -3,7 +3,7 @@ import { ContentRating, ExtensionInfo, SourceIntents } from "@paperback/types";
 export default {
     name: "Nyx Scans",
     description: "Read webtoons from Nyx Scans (nyxscans.com)",
-    version: "1.0.3",
+    version: "1.1.0",
     icon: "icon.png",
     language: "en",
     contentRating: ContentRating.MATURE,

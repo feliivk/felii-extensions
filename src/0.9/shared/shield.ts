@@ -1,4 +1,4 @@
-// Escudo anti-bots "vShield" del CMS que comparten VortexScans y HiveToons.
+// Escudo anti-bots "vShield" del CMS que comparten VortexScans, HiveToons y NyxScans.
 //
 // Cuando se activa, el sitio responde `307` con `Location` a la misma URL y una cookie
 // `_1__vShield_v=<hash>`; repitiendo la petición con esa cookie entrega la página. La

@@ -34,6 +34,8 @@ import {
 import * as cheerio from "cheerio";
 
 import { fallbackCover, HostPolicy, HttpStatusError, isCloudflareChallenge, isOk } from "../shared/net";
+import { readerPages } from "../shared/reader";
+import { ShieldCookies, siteRequestHeaders, withHeaders } from "../shared/shield";
 
 // URLs base
 const WEB_URL = "https://nyxscans.com";
@@ -41,6 +43,9 @@ const API_URL = "https://api.nyxscans.com";
 const FALLBACK_COVER = fallbackCover("NyxScans");
 // Hosts propios: la web, la API (api.) y las imágenes (media., storage.) cuelgan del mismo dominio.
 const HOSTS = new HostPolicy(["nyxscans.com"]);
+// Escudo anti-bots del sitio (vShield, activo desde dic 2026): cookies y reintentos, ver
+// shared/shield.ts. La cookie se pide con una URL ligera del sitio que el escudo también cubre.
+const SHIELD = new ShieldCookies(HOSTS, { source: "Nyx Scans", primeUrl: `${WEB_URL}/robots.txt` });
 const COOKIE_STATE_KEY = "cookie_store_cookies";
 
 // Caché del HTML de /series/{slug} y del home (varias llamadas seguidas lo reutilizan)
@@ -152,14 +157,16 @@ function createCookieStorage(): CookieStorageInterceptor {
 class NyxScansInterceptor extends PaperbackInterceptor {
     override async interceptRequest(request: Request): Promise<Request> {
         cachedUserAgent = await Application.getDefaultUserAgent();
-        request.headers = {
-            ...request.headers,
-            // Referer y Origin delatan el sitio: sólo se envían a sus propios hosts.
-            ...(HOSTS.isOwn(request.url) ? { referer: `${WEB_URL}/`, origin: WEB_URL } : {}),
-            "user-agent": cachedUserAgent,
-            accept: "*/*",
-        };
-        return request;
+        // A un host ajeno no se le dice desde qué sitio llega la petición, tampoco cuando es
+        // el destino de una redirección (que hereda las cabeceras de la petición original).
+        request.headers = siteRequestHeaders(
+            request,
+            HOSTS.isOwn(request.url),
+            { referer: `${WEB_URL}/`, origin: WEB_URL },
+            { "user-agent": cachedUserAgent, accept: "*/*" },
+        );
+        // Añade la cookie del escudo a los hosts propios y se la quita a los ajenos.
+        return SHIELD.apply(request);
     }
 
     override async interceptResponse(
@@ -167,6 +174,7 @@ class NyxScansInterceptor extends PaperbackInterceptor {
         response: Response,
         data: ArrayBuffer,
     ): Promise<ArrayBuffer> {
+        SHIELD.onResponse(request, response);
         // El "managed challenge" se anuncia con la cabecera cf-mitigated (también en imágenes).
         // Sólo cuenta en hosts propios: el bypass se resuelve contra nyxscans.com.
         if (HOSTS.isOwn(request.url) && isCloudflareChallenge(response)) throw cloudflareError();
@@ -206,11 +214,35 @@ export class NyxScansExtension implements NyxScansImplementation {
     });
 
     private pageCache = new Map<string, { data: string; expiry: number }>();
+    // Descargas de página en curso: varias secciones del home se piden a la vez.
+    private pagePending = new Map<string, Promise<string>>();
 
     async initialise(): Promise<void> {
-        this.requestManager.registerInterceptor();
+        // El almacén de cookies va antes: también guarda la del escudo, que puede estar caducada,
+        // y es SHIELD.apply (en requestManager) quien la cambia por la vigente y conserva el resto.
         this.cookieStorage.registerInterceptor();
+        this.requestManager.registerInterceptor();
         this.globalRateLimiter.registerInterceptor();
+        // El escudo responde 307 a la misma URL con una cookie nueva: hay que reenviarla
+        // al seguir la redirección. Si la app no admite el manejador, SHIELD.fetch lo dice.
+        try {
+            Application.setRedirectHandler(
+                Application.Selector(this as NyxScansExtension, "handleRedirect"),
+            );
+        } catch {
+            // Sin manejador las páginas en caché siguen cargando; el resto da un error claro.
+        }
+    }
+
+    async handleRedirect(proposedRequest: Request, redirectedResponse: Response): Promise<Request | undefined> {
+        if (!SHIELD.onRedirect(proposedRequest, redirectedResponse)) return undefined;
+        // A un host ajeno no le llegan las cookies heredadas del sitio (cf_clearance).
+        if (!HOSTS.isOwn(proposedRequest.url)) {
+            proposedRequest.headers = withHeaders(proposedRequest.headers, {}, ["cookie"]);
+            proposedRequest.cookies = {};
+        }
+        // La petición redirigida no pasa por los interceptores: mismas cookies y cabeceras.
+        return this.requestManager.interceptRequest(await this.cookieStorage.interceptRequest(proposedRequest));
     }
 
     // Callback clásico del bypass: la app sólo entrega las cookies del WebView.
@@ -227,8 +259,9 @@ export class NyxScansExtension implements NyxScansImplementation {
 
     // ---- fetch helpers ----
 
+    // El escudo (redirecciones, cookie de la API, 429) lo resuelve SHIELD.fetch con reintentos acotados.
     private async fetchText(url: string): Promise<string> {
-        const [response, data] = await Application.scheduleRequest({ url, method: "GET" });
+        const [response, data] = await SHIELD.fetch(url);
         const body = Application.arrayBufferToUTF8String(data);
         if (HOSTS.isOwn(url) && isCloudflareChallenge(response, body)) throw cloudflareError();
         if (!isOk(response.status)) {
@@ -248,13 +281,23 @@ export class NyxScansExtension implements NyxScansImplementation {
 
     // HTML de una página con el estado embebido ya normalizado (ver stripRefs).
     private async getPageState(path: string): Promise<string> {
-        const now = Date.now();
         const cached = this.pageCache.get(path);
-        if (cached && cached.expiry > now) return cached.data;
+        if (cached && cached.expiry > Date.now()) return cached.data;
 
+        // Quien pide la misma página mientras se descarga espera esa descarga: una ráfaga
+        // de peticiones iguales es justo lo que el escudo del sitio castiga con un 429.
+        let pending = this.pagePending.get(path);
+        if (!pending) {
+            pending = this.loadPageState(path).finally(() => this.pagePending.delete(path));
+            this.pagePending.set(path, pending);
+        }
+        return pending;
+    }
+
+    private async loadPageState(path: string): Promise<string> {
         const data = this.stripRefs(await this.fetchText(`${WEB_URL}${path}`));
         if (this.pageCache.size >= PAGE_CACHE_MAX) this.pageCache.clear();
-        this.pageCache.set(path, { data, expiry: now + PAGE_CACHE_TTL });
+        this.pageCache.set(path, { data, expiry: Date.now() + PAGE_CACHE_TTL });
         return data;
     }
 
@@ -581,11 +624,7 @@ export class NyxScansExtension implements NyxScansImplementation {
         const url = `${WEB_URL}/series/${this.pathSegment(chapter.sourceManga.mangaId)}/${this.pathSegment(chapter.chapterId)}`;
         const $ = cheerio.load(await this.fetchText(url));
 
-        const pages: string[] = [];
-        $("img[data-reader-page-image]").each((_i, el) => {
-            const src = ($(el).attr("src") || $(el).attr("data-src") || "").trim();
-            if (src.startsWith("https://")) pages.push(src);
-        });
+        const pages = readerPages($);
         // Un capítulo sin páginas abriría el lector en blanco, sin explicación.
         if (pages.length === 0) {
             throw new Error(`Nyx Scans returned no pages for chapter ${chapter.chapterId} (it may be locked).`);

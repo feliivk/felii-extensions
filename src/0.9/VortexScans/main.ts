@@ -30,6 +30,7 @@ import {
 import * as cheerio from "cheerio";
 
 import { fallbackCover, HostPolicy, HttpStatusError, isCloudflareChallenge, isOk } from "../shared/net";
+import { readerPages } from "../shared/reader";
 import { ShieldCookies, siteRequestHeaders } from "../shared/shield";
 
 // URLs base
@@ -536,11 +537,7 @@ export class VortexScansExtension implements VortexScansImplementation {
         const url = `${WEB_URL}/series/${chapter.sourceManga.mangaId}/${chapter.chapterId}`;
         const $ = cheerio.load(await this.fetchText(url));
 
-        const pages: string[] = [];
-        $("img[data-reader-page-image]").each((_i, el) => {
-            const src = ($(el).attr("src") || $(el).attr("data-src") || "").trim();
-            if (src.startsWith("https://")) pages.push(src);
-        });
+        const pages = readerPages($);
         // Un capítulo sin páginas se abriría en blanco: mejor un error que lo explique.
         if (pages.length === 0) {
             throw new Error(`VortexScans: no pages found for chapter ${chapter.chapterId} (it may be locked or the reader layout changed)`);

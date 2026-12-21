@@ -127,6 +127,13 @@ export class OlympusExtension implements OlympusImplementation {
         });
     }
 
+    // Desde dic 2026 la API da las portadas como ruta del propio sitio ("/img/240/...").
+    private coverUrl(cover: unknown): string {
+        const url = typeof cover === "string" ? cover.trim() : "";
+        if (url.startsWith("https://")) return url;
+        return /^\/[^/]/.test(url) ? `${WEB_URL}${url}` : FALLBACK_COVER;
+    }
+
     private mapStatus(statusName: string): string {
         const s = this.normalize(statusName);
         if (s.includes("finalizado") || s.includes("completado")) return "Completed";
@@ -158,7 +165,7 @@ export class OlympusExtension implements OlympusImplementation {
             mangaInfo: {
                 primaryTitle: (d?.name ?? mangaId).trim(),
                 secondaryTitles: [],
-                thumbnailUrl: d?.cover || FALLBACK_COVER,
+                thumbnailUrl: this.coverUrl(d?.cover),
                 synopsis: (d?.summary ?? "").trim() || "Sin descripción disponible.",
                 contentRating: ContentRating.MATURE,
                 status: this.mapStatus(d?.status?.name ?? ""),
@@ -264,7 +271,7 @@ export class OlympusExtension implements OlympusImplementation {
             items.push({
                 mangaId,
                 title: (s?.name ?? "").trim(),
-                imageUrl: s?.cover || FALLBACK_COVER,
+                imageUrl: this.coverUrl(s?.cover),
                 // Sin contentRating explícito la app trata el ítem como "Unknown"
                 // y difumina la portada con una "U"; se declara siempre.
                 contentRating: ContentRating.MATURE,
@@ -299,7 +306,7 @@ export class OlympusExtension implements OlympusImplementation {
                 .map((x: any) => ({
                     type: "simpleCarouselItem" as const,
                     mangaId: this.toSafeId(x?.slug ?? ""),
-                    imageUrl: x?.cover || FALLBACK_COVER,
+                    imageUrl: this.coverUrl(x?.cover),
                     title: (x?.name ?? "").trim(),
                     contentRating: ContentRating.MATURE,
                 }))
@@ -323,7 +330,7 @@ export class OlympusExtension implements OlympusImplementation {
                 .map((x: any) => ({
                     type: "featuredCarouselItem" as const,
                     mangaId: this.toSafeId(x.slug),
-                    imageUrl: x?.cover || FALLBACK_COVER,
+                    imageUrl: this.coverUrl(x?.cover),
                     title: (x?.name ?? "").trim(),
                     contentRating: ContentRating.MATURE,
                 }));
@@ -338,7 +345,7 @@ export class OlympusExtension implements OlympusImplementation {
                 return {
                     type: "simpleCarouselItem" as const,
                     mangaId: this.toSafeId(x.slug),
-                    imageUrl: x?.cover || FALLBACK_COVER,
+                    imageUrl: this.coverUrl(x?.cover),
                     title: (x?.name ?? "").trim(),
                     subtitle: lastCh?.name ? `Cap. ${lastCh.name}` : undefined,
                     contentRating: ContentRating.MATURE,

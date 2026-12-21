@@ -366,12 +366,12 @@ export class MangaOniExtension implements MangaOniImplementation {
         const chapters: Chapter[] = [];
         const seen = new Set<string>();
 
-        $('#c_list a[href*="/lector/"]').each((_i, el) => {
+        $('#c_list a[href*="/lector/"], #c_list a[href*="/leer/"]').each((_i, el) => {
             const row = $(el);
 
-            // /lector/<slug>/<id>/ (a veces con /cascada/ al final)
+            // /lector/<slug>/<id>/ (a veces con /cascada/ al final); en las novelas, /leer/
             const href = row.attr("href") || "";
-            const uploadId = href.match(/\/lector\/[^/]+\/(\d+)/)?.[1] || "";
+            const uploadId = href.match(/\/(?:lector|leer)\/[^/]+\/(\d+)/)?.[1] || "";
             if (!uploadId || seen.has(uploadId)) return;
 
             const timeEl = row.find("span.timeago").first();
@@ -409,10 +409,12 @@ export class MangaOniExtension implements MangaOniImplementation {
 
     async getChapterDetails(chapter: Chapter): Promise<ChapterDetails> {
         // El slug de la serie es la segunda parte del ID ("manga/dragon-ball-super")
-        const slug = chapter.sourceManga.mangaId.split("/")[1];
+        const [type, slug] = chapter.sourceManga.mangaId.split("/");
         if (!slug) throw new Error(`ID de manga inválido: ${chapter.sourceManga.mangaId}`);
 
-        const html = await this.fetchText(`${WEB_URL}/lector/${slug}/${chapter.chapterId}/`);
+        // Las novelas son páginas escaneadas con el mismo formato, pero en otra ruta.
+        const reader = type === "novela" ? "leer" : "lector";
+        const html = await this.fetchText(`${WEB_URL}/${reader}/${slug}/${chapter.chapterId}/`);
 
         // Las páginas van en un base64: atob(unicap) = "<dirCDN>||[\"001.webp?up=...\",...]||..."
         const encoded = html.match(/var\s+unicap\s*=\s*'([^']+)'/)?.[1];
