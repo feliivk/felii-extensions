@@ -26,7 +26,8 @@ import {
     TagSection,
     ToggleRow,
 } from "@paperback/types";
-import { fallbackCover, HostPolicy, HttpStatusError, isOk } from "../shared/net";
+import { fallbackCover, headerOf, HostPolicy, HttpStatusError, isOk } from "../shared/net";
+import { emptyPageImage } from "./emptyPage";
 
 // URLs base
 // El backend dejó de servirse desde Railway (manhwawebbackend-production.up.railway.app)
@@ -169,9 +170,14 @@ class ManhwaWebInterceptor extends PaperbackInterceptor {
 
     override async interceptResponse(
         _request: Request,
-        _response: Response,
+        response: Response,
         data: ArrayBuffer,
     ): Promise<ArrayBuffer> {
+        // Algunas páginas están subidas vacías al CDN (El Asesino Pietro 111, páginas 13 y 77):
+        // se cambian por un aviso para que el lector no falle al decodificarlas.
+        if (data.byteLength === 0 && isOk(response.status) && headerOf(response, "content-type").startsWith("image/")) {
+            return emptyPageImage();
+        }
         return data;
     }
 }
