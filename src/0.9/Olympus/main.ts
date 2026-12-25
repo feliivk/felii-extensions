@@ -243,7 +243,9 @@ export class OlympusExtension implements OlympusImplementation {
         // solo se aceptan URLs https tal cual las sirve la API
         const pages = raw
             .filter((p) => typeof p === "string" && p.startsWith("https://"))
-            .map((p) => encodeURI(p));
+            // Algunas URLs ya vienen codificadas ("012%20(1).webp"): se deshace el "%25" que
+            // encodeURI pone sobre un %XX existente, o quedaría %2520 y el CDN daría 404.
+            .map((p) => encodeURI(p).replace(/%25([0-9A-F]{2})/gi, "%$1"));
         if (pages.length === 0) {
             throw new Error("No se encontraron páginas en este capítulo (puede que el sitio haya cambiado)");
         }
