@@ -390,19 +390,43 @@ export class ManhwaWebExtension implements ManhwaWebImplementation {
         return [`${mangaId}${id.slice(dash)}`, id];
     }
 
-    async getChapterDetails(chapter: Chapter): Promise<ChapterDetails> {
-        // El lector usa /chapters/see_new (img en la raíz); el antiguo /chapters/see
-        // (img dentro de chapter) da 404 en los capítulos nuevos y queda de respaldo.
-        type ReaderResponse = { img?: string[]; chapter?: { img?: string[] } | number };
-        let data: ReaderResponse | undefined;
-        for (const id of this.readerIds(chapter)) {
+    // Cuando el sitio resube un capítulo (26_01 → 26_02) borra la versión vieja, pero su
+    // `link` principal la sigue apuntando: la vigente solo aparece en `versions`.
+    private async currentVersionIds(chapter: Chapter): Promise<string[]> {
+        const id = chapter.chapterId;
+        const idOf = (link: string) => this.toSafeId(link.split("/").filter(Boolean).pop() ?? "");
+        const versionsOf = (ch: ApiChapter) =>
+            (ch.versions ?? []).flatMap((v) => (v.link ? [idOf(v.link)] : [])).filter(Boolean);
+
+        const all = (await this.getSee(chapter.sourceManga.mangaId)).chapters ?? [];
+        const number = id.slice(id.lastIndexOf("-") + 1).split("_")[0];
+        const match =
+            all.find((ch) => (ch.link && idOf(ch.link) === id) || versionsOf(ch).includes(id)) ??
+            all.find((ch) => String(ch.chapter) === number);
+        if (!match) return [];
+        const tried = this.readerIds(chapter);
+        return versionsOf(match)
+            .flatMap((chapterId) => this.readerIds({ ...chapter, chapterId }))
+            .filter((candidate) => !tried.includes(candidate));
+    }
+
+    private async fetchReader<T>(ids: string[]): Promise<T | undefined> {
+        for (const id of ids) {
             try {
-                data = await this.fetchJson<ReaderResponse>(`${API_URL}/chapters/see_new/${id}`);
-                break;
+                return await this.fetchJson<T>(`${API_URL}/chapters/see_new/${id}`);
             } catch {
                 // siguiente candidato
             }
         }
+        return undefined;
+    }
+
+    async getChapterDetails(chapter: Chapter): Promise<ChapterDetails> {
+        // El lector usa /chapters/see_new (img en la raíz); el antiguo /chapters/see
+        // (img dentro de chapter) da 404 en los capítulos nuevos y queda de respaldo.
+        type ReaderResponse = { img?: string[]; chapter?: { img?: string[] } | number };
+        let data = await this.fetchReader<ReaderResponse>(this.readerIds(chapter));
+        data ??= await this.fetchReader<ReaderResponse>(await this.currentVersionIds(chapter).catch(() => []));
         data ??= await this.fetchJson<ReaderResponse>(`${API_URL}/chapters/see/${chapter.chapterId}`);
         const legacy = typeof data.chapter === "object" ? data.chapter?.img : undefined;
         const raw = Array.isArray(data.img) ? data.img : Array.isArray(legacy) ? legacy : [];
