@@ -74,6 +74,8 @@ interface SeeResponse {
     _tipo?: string;
     _erotico?: string;
     _creation?: string;
+    // Obras retiradas por derechos de autor: llegan sin capítulos
+    copyright?: unknown;
     chapters?: ApiChapter[];
 }
 
@@ -210,12 +212,26 @@ export class ManhwaWebExtension implements ManhwaWebImplementation {
 
     // ---- fetch helpers ----
 
+    // El lector ve este texto tal cual en la app: que diga la causa, no solo el número.
+    private statusMessage(status: number, url: string): string {
+        if (status === 404) return `ManhwaWeb ya no tiene este contenido (404): ${url}`;
+        if (status === 429) {
+            return `ManhwaWeb está limitando las peticiones (429). Espera un momento y vuelve a intentarlo: ${url}`;
+        }
+        if (status >= 500) return `ManhwaWeb no está respondiendo (error ${status}). Inténtalo más tarde: ${url}`;
+        return `La petición falló (${status}): ${url}`;
+    }
+
     private async fetchJson<T = any>(url: string): Promise<T> {
         const [response, data] = await Application.scheduleRequest({ url, method: "GET" });
         if (!isOk(response.status)) {
-            throw new HttpStatusError(response.status, url, `La petición falló (${response.status}): ${url}`);
+            throw new HttpStatusError(response.status, url, this.statusMessage(response.status, url));
         }
-        return JSON.parse(Application.arrayBufferToUTF8String(data)) as T;
+        try {
+            return JSON.parse(Application.arrayBufferToUTF8String(data)) as T;
+        } catch {
+            throw new Error(`ManhwaWeb devolvió una respuesta que no se puede leer. Inténtalo más tarde: ${url}`);
+        }
     }
 
     private async getSee(mangaId: string): Promise<SeeResponse> {
@@ -224,6 +240,11 @@ export class ManhwaWebExtension implements ManhwaWebImplementation {
         if (cached && cached.expiry > now) return cached.data;
 
         const data = await this.fetchJson<SeeResponse>(`${API_URL}/manhwa/see/${mangaId}`);
+        // Un 200 con otro formato (aviso de error, objeto vacío) no es una ficha: darlo por
+        // bueno dejaría la obra "Sin título" y sin capítulos en la biblioteca del lector.
+        if (!data || typeof data !== "object" || !Array.isArray(data.chapters)) {
+            throw new Error("ManhwaWeb devolvió una ficha con un formato inesperado. Inténtalo más tarde.");
+        }
         if (this.seeCache.size >= SEE_CACHE_MAX) this.seeCache.clear();
         this.seeCache.set(mangaId, { data, expiry: now + SEE_CACHE_TTL });
         return data;
@@ -312,13 +333,15 @@ export class ManhwaWebExtension implements ManhwaWebImplementation {
         const title = this.pickTitle(data);
         const image = data._imagen || FALLBACK_COVER;
         HOSTS.learn(image);
-        const synopsis = data._sinopsis || "Sin descripción disponible.";
+        const removed = data.copyright ? "ManhwaWeb retiró los capítulos de esta obra por derechos de autor.\n\n" : "";
+        const synopsis = removed + (data._sinopsis || "Sin descripción disponible.");
         const author = this.joinCreators(data.autor) || data._extras?.autores?.join(", ") || undefined;
         const artist = this.joinCreators(data.artista) || undefined;
 
         const tags: Tag[] = [];
         if (Array.isArray(data._categoris)) {
             for (const cat of data._categoris) {
+                if (!cat || typeof cat !== "object") continue;
                 const key = Object.keys(cat)[0];
                 if (key) tags.push({ id: key, title: cat[key] ?? key });
             }
@@ -352,14 +375,20 @@ export class ManhwaWebExtension implements ManhwaWebImplementation {
         const data = await this.getSee(sourceManga.mangaId);
         const rawChapters = data.chapters ?? [];
         const chapters: Chapter[] = [];
+        const seen = new Set<string>();
 
         for (const ch of rawChapters) {
+            // Como el sitio: una entrada sin número de capítulo no se muestra
+            if (!ch || ch.chapter == null) continue;
             let chId = "";
             // El slug del capítulo incluye el del manga → puede traer `¡`/`!` también
-            const espLink = ch.link ?? ch.versions?.find((v) => v.link)?.link;
+            const espLink = ch.link ?? ch.versions?.find((v) => v?.link)?.link;
             const link = espLink ?? ch.link_raw;
             if (link) chId = this.toSafeId(link.split("/").filter(Boolean).pop() ?? "");
             if (!chId) chId = `${sourceManga.mangaId}-${ch.chapter}_01`;
+            // La API repite a veces la misma entrada: dos capítulos con el mismo id son uno solo
+            if (seen.has(chId)) continue;
+            seen.add(chId);
             const created = ch.create ?? ch.versions?.[0]?.create;
             const isRaw = !espLink && !!ch.link_raw;
 
@@ -396,13 +425,13 @@ export class ManhwaWebExtension implements ManhwaWebImplementation {
         const id = chapter.chapterId;
         const idOf = (link: string) => this.toSafeId(link.split("/").filter(Boolean).pop() ?? "");
         const versionsOf = (ch: ApiChapter) =>
-            (ch.versions ?? []).flatMap((v) => (v.link ? [idOf(v.link)] : [])).filter(Boolean);
+            (ch?.versions ?? []).flatMap((v) => (v?.link ? [idOf(v.link)] : [])).filter(Boolean);
 
         const all = (await this.getSee(chapter.sourceManga.mangaId)).chapters ?? [];
         const number = id.slice(id.lastIndexOf("-") + 1).split("_")[0];
         const match =
-            all.find((ch) => (ch.link && idOf(ch.link) === id) || versionsOf(ch).includes(id)) ??
-            all.find((ch) => String(ch.chapter) === number);
+            all.find((ch) => (ch?.link && idOf(ch.link) === id) || versionsOf(ch).includes(id)) ??
+            all.find((ch) => ch && String(ch.chapter) === number);
         if (!match) return [];
         const tried = this.readerIds(chapter);
         return versionsOf(match)
@@ -414,22 +443,28 @@ export class ManhwaWebExtension implements ManhwaWebImplementation {
         for (const id of ids) {
             try {
                 return await this.fetchJson<T>(`${API_URL}/chapters/see_new/${id}`);
-            } catch {
-                // siguiente candidato
+            } catch (error) {
+                // Solo un 404 significa que esa versión no existe. Cualquier otro fallo (límite
+                // de peticiones, caída del sitio) se muestra tal cual en vez de seguir probando.
+                if (!(error instanceof HttpStatusError) || error.status !== 404) throw error;
             }
         }
         return undefined;
     }
 
     async getChapterDetails(chapter: Chapter): Promise<ChapterDetails> {
-        // El lector usa /chapters/see_new (img en la raíz); el antiguo /chapters/see
-        // (img dentro de chapter) da 404 en los capítulos nuevos y queda de respaldo.
-        type ReaderResponse = { img?: string[]; chapter?: { img?: string[] } | number };
+        // El lector usa /chapters/see_new (img en la raíz). El antiguo /chapters/see ya no
+        // existe en el sitio: usarlo de respaldo convertía cualquier fallo en un 404 engañoso.
+        type ReaderResponse = { img?: string[] };
         let data = await this.fetchReader<ReaderResponse>(this.readerIds(chapter));
-        data ??= await this.fetchReader<ReaderResponse>(await this.currentVersionIds(chapter).catch(() => []));
-        data ??= await this.fetchJson<ReaderResponse>(`${API_URL}/chapters/see/${chapter.chapterId}`);
-        const legacy = typeof data.chapter === "object" ? data.chapter?.img : undefined;
-        const raw = Array.isArray(data.img) ? data.img : Array.isArray(legacy) ? legacy : [];
+        data ??= await this.fetchReader<ReaderResponse>(await this.currentVersionIds(chapter));
+        if (!data) {
+            throw new Error(
+                "Este capítulo ya no está en ManhwaWeb (lo borraron o lo resubieron). " +
+                    "Actualiza la lista de capítulos de la obra.",
+            );
+        }
+        const raw = Array.isArray(data.img) ? data.img : [];
         // Solo URLs https: descarta cualquier esquema raro que traiga la API
         const pages = raw.filter((p) => typeof p === "string" && p.startsWith("https://"));
         if (pages.length === 0) {
