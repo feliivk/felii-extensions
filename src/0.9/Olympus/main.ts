@@ -39,6 +39,16 @@ const LIST_CACHE_TTL = 300_000; // 5 min
 // Tope de páginas de capítulos (40/página → 2000 capítulos)
 const MAX_CHAPTER_PAGES = 50;
 
+// Olympus cambia cada pocos días el slug de muchas series (termina en -AAAAMMDD-HHMMSSmmm) y su
+// API solo responde al slug vigente: con el anterior da 404. Lo único que no cambia es el id
+// numérico de la serie. Aquí se guarda, por cada mangaId que la app conoce (el slug que tenía
+// la serie cuando se abrió por primera vez), ese id y el último slug que respondió.
+const SLUGS_STATE_KEY = "olympus.slugs";
+const SERIES_GONE = "Olympus cambió la dirección de esta serie o la eliminó. Búscala otra vez en Olympus.";
+const CHAPTER_GONE = "Este capítulo ya no está disponible en Olympus";
+
+type SeriesRef = { id: number; slug: string };
+
 interface OlympusMetadata {
     page?: number;
 }
@@ -82,6 +92,10 @@ export class OlympusExtension implements OlympusImplementation {
     // (/api/capitulo/<slug>/<n>) se direcciona por número, no por id; el chapterId
     // sigue siendo el id numérico para no perder el progreso de lectura guardado.
     private chapterNames = new Map<string, Map<string, string>>();
+    // mangaId → id numérico de la serie y slug vigente (persistido en SLUGS_STATE_KEY)
+    private slugBook: Map<string, SeriesRef> | undefined;
+    // id numérico de la serie → mangaId con el que la app la tiene guardada
+    private savedAs = new Map<number, string>();
 
     async initialise(): Promise<void> {
         this.requestManager.registerInterceptor();
@@ -142,11 +156,103 @@ export class OlympusExtension implements OlympusImplementation {
         return "Ongoing"; // "Activo"
     }
 
+    // ---- slugs que cambian ----
+
+    private book(): Map<string, SeriesRef> {
+        if (this.slugBook) return this.slugBook;
+        const book = new Map<string, SeriesRef>();
+        try {
+            const saved: unknown = JSON.parse(String(Application.getState(SLUGS_STATE_KEY) ?? "[]"));
+            for (const entry of Array.isArray(saved) ? saved : []) {
+                const [mangaId, id, slug] = Array.isArray(entry) ? entry : [];
+                if (typeof mangaId !== "string" || typeof id !== "number" || typeof slug !== "string") continue;
+                book.set(mangaId, { id, slug });
+                this.savedAs.set(id, mangaId);
+            }
+        } catch {
+            // estado ilegible: se empieza de cero
+        }
+        this.slugBook = book;
+        return book;
+    }
+
+    private currentSlug(mangaId: string): string {
+        return this.book().get(mangaId)?.slug ?? mangaId;
+    }
+
+    private remember(mangaId: string, id: unknown, slug: string): void {
+        if (typeof id !== "number" || !slug) return;
+        const book = this.book();
+        const known = book.get(mangaId);
+        if (known?.id === id && known.slug === slug && this.savedAs.get(id) === mangaId) return;
+        // Al final de la lista: si la app guarda la misma serie con dos slugs, vale el último que usó.
+        book.delete(mangaId);
+        book.set(mangaId, { id, slug });
+        this.savedAs.set(id, mangaId);
+        const entries = Array.from(book, ([key, ref]) => [key, ref.id, ref.slug]);
+        Application.setState(JSON.stringify(entries), SLUGS_STATE_KEY);
+    }
+
+    private slugBase(slug: string): string {
+        return slug.replace(/-\d{8}-\d{6,}$/, "");
+    }
+
+    // Slug vigente de una serie cuyo slug dejó de responder; undefined si no se encuentra otro.
+    // Se busca en el catálogo por id numérico y, si aún no se conoce, por el slug sin su fecha.
+    private async relocate(mangaId: string, tried: string): Promise<string | undefined> {
+        let cached = this.listCache !== undefined && this.listCache.expiry > Date.now();
+        for (;;) {
+            const list = await this.getFullList();
+            const comics = list.filter((s) => s?.type === "comic" && typeof s?.slug === "string");
+            const id = this.book().get(mangaId)?.id;
+            const base = this.slugBase(mangaId);
+            const sameName = comics.filter((s) => this.slugBase(this.toSafeId(s.slug)) === base);
+            const hit =
+                (id === undefined ? undefined : comics.find((s) => s.id === id)) ??
+                (sameName.length === 1 ? sameName[0] : undefined);
+            const slug = hit ? this.toSafeId(hit.slug) : "";
+            if (slug && slug !== tried) {
+                this.remember(mangaId, hit.id, slug);
+                return slug;
+            }
+            if (!cached) return undefined;
+            this.listCache = undefined; // el catálogo en caché puede ser anterior al cambio de slug
+            cached = false;
+        }
+    }
+
+    // GET a una ruta que lleva el slug de la serie. Si da 404 se busca el slug vigente y se
+    // reintenta una vez; `gone` es el mensaje cuando tampoco así existe.
+    private async fetchSeries<T = any>(mangaId: string, url: (slug: string) => string, gone: string): Promise<T> {
+        let slug = this.currentSlug(mangaId);
+        for (let relocated = false; ; relocated = true) {
+            try {
+                return await this.fetchJson<T>(url(slug));
+            } catch (error) {
+                if (!(error instanceof HttpStatusError) || error.status !== 404) throw error;
+                const moved = relocated ? undefined : await this.relocate(mangaId, slug);
+                if (!moved) throw new Error(gone);
+                slug = moved;
+            }
+        }
+    }
+
+    // mangaId de un ítem de un listado: su slug, salvo que la app ya tenga esa serie guardada
+    // con un slug anterior (con el nuevo la mostraría como otra serie, fuera de la biblioteca).
+    private mangaIdOf(item: any): string {
+        const slug = this.toSafeId(String(item?.slug ?? ""));
+        if (!slug) return "";
+        this.book();
+        return (item?.type !== "novel" && this.savedAs.get(item?.id)) || slug;
+    }
+
     // ---- manga details ----
 
     async getMangaDetails(mangaId: string): Promise<SourceManga> {
-        const json = await this.fetchJson<any>(`${API_URL}/series/${mangaId}`);
+        const json = await this.fetchSeries<any>(mangaId, (slug) => `${API_URL}/series/${slug}`, SERIES_GONE);
         const d = json?.data ?? json;
+        const slug = d?.slug ? this.toSafeId(String(d.slug)) : this.currentSlug(mangaId);
+        this.remember(mangaId, d?.id, slug);
 
         const tags: Tag[] = [];
         for (const g of d?.genres ?? []) {
@@ -172,7 +278,7 @@ export class OlympusExtension implements OlympusImplementation {
                 author: d?.team?.name?.trim() || undefined,
                 rating,
                 tagGroups,
-                shareUrl: `${WEB_URL}/series/comic-${mangaId}`,
+                shareUrl: `${WEB_URL}/series/comic-${slug}`,
             },
         };
     }
@@ -187,9 +293,9 @@ export class OlympusExtension implements OlympusImplementation {
         let lastPage = 1;
 
         do {
-            const json = await this.fetchJson<any>(
-                `${API_URL}/series/${mangaId}/chapters?page=${page}&direction=desc&type=comic`,
-            );
+            const query = `chapters?page=${page}&direction=desc&type=comic`;
+            const url = (slug: string) => `${API_URL}/series/${slug}/${query}`;
+            const json = await this.fetchSeries<any>(mangaId, url, SERIES_GONE);
             lastPage = Math.min(json?.meta?.last_page ?? 1, MAX_CHAPTER_PAGES);
             for (const ch of json?.data ?? []) {
                 list.push(ch);
@@ -233,11 +339,11 @@ export class OlympusExtension implements OlympusImplementation {
             await this.fetchChapterList(mangaId);
             name = this.chapterNames.get(mangaId)?.get(chapter.chapterId);
         }
-        if (name === undefined) throw new Error("Este capítulo ya no está disponible en Olympus");
+        if (name === undefined) throw new Error(CHAPTER_GONE);
 
-        const json = await this.fetchJson<any>(
-            `${API_URL}/capitulo/${mangaId}/${encodeURIComponent(name)}?type=comic`,
-        );
+        const path = `${encodeURIComponent(name)}?type=comic`;
+        const url = (slug: string) => `${API_URL}/capitulo/${slug}/${path}`;
+        const json = await this.fetchSeries<any>(mangaId, url, CHAPTER_GONE);
         const raw: string[] = json?.chapter?.pages ?? json?.data?.chapter?.pages ?? [];
         // Los nombres de archivo traen espacios y acentos → encodeURI;
         // solo se aceptan URLs https tal cual las sirve la API
@@ -267,7 +373,7 @@ export class OlympusExtension implements OlympusImplementation {
         for (const s of list) {
             if (s?.type !== "comic") continue; // las novelas no son leíbles como imágenes
             if (term && !this.normalize(s?.name ?? "").includes(term)) continue;
-            const mangaId = this.toSafeId(s?.slug ?? "");
+            const mangaId = this.mangaIdOf(s);
             if (!mangaId || seen.has(mangaId)) continue;
             seen.add(mangaId);
             items.push({
@@ -307,7 +413,7 @@ export class OlympusExtension implements OlympusImplementation {
                 .filter((x: any) => x?.type === "comic")
                 .map((x: any) => ({
                     type: "simpleCarouselItem" as const,
-                    mangaId: this.toSafeId(x?.slug ?? ""),
+                    mangaId: this.mangaIdOf(x),
                     imageUrl: this.coverUrl(x?.cover),
                     title: (x?.name ?? "").trim(),
                     contentRating: ContentRating.MATURE,
@@ -331,7 +437,7 @@ export class OlympusExtension implements OlympusImplementation {
                 .filter((x: any) => x?.type === "comic" && x?.slug)
                 .map((x: any) => ({
                     type: "featuredCarouselItem" as const,
-                    mangaId: this.toSafeId(x.slug),
+                    mangaId: this.mangaIdOf(x),
                     imageUrl: this.coverUrl(x?.cover),
                     title: (x?.name ?? "").trim(),
                     contentRating: ContentRating.MATURE,
@@ -346,7 +452,7 @@ export class OlympusExtension implements OlympusImplementation {
                 const lastCh = x?.last_chapters?.[0];
                 return {
                     type: "simpleCarouselItem" as const,
-                    mangaId: this.toSafeId(x.slug),
+                    mangaId: this.mangaIdOf(x),
                     imageUrl: this.coverUrl(x?.cover),
                     title: (x?.name ?? "").trim(),
                     subtitle: lastCh?.name ? `Cap. ${lastCh.name}` : undefined,
