@@ -25,6 +25,8 @@ import { fallbackCover, HostPolicy, HttpStatusError, isOk } from "../shared/net"
 import { enforceReaderMarkup, escapeXml, hasReadableContent, isReaderImageUrl, toXmlSafe } from "../shared/xml";
 
 const WEB_URL = "https://animerikosuper.blogspot.com";
+// Segundo blog del mismo autor: desde 2023 los índices enlazan en él parte de los capítulos.
+const SECOND_BLOG = "animeshoy12";
 const FALLBACK_COVER = fallbackCover("Topcur");
 
 // Sólo el blog: blogspot.com es una plataforma compartida, y las imágenes
@@ -45,6 +47,16 @@ const PAGE_TTL = 300_000; // 5 min — el índice de SSS-Class pesa ~150 KB
 const PAGE_CACHE_MAX = 8;
 const DISCOVER_PER_PAGE = 24;
 
+// Bloques que el índice numera aparte (1, 2, 3… otra vez) y cómo se titulan sus capítulos
+const SIDE_LABELS: [RegExp, string][] = [
+    [/(?:^|[^\p{L}])(?:side[\s-]+story|historia[\s-]+paralela|story)(?!\p{L})/iu, "Historia paralela"],
+    [/(?:^|[^\p{L}])special(?!\p{L})/iu, "Especial"],
+    [/(?:^|[^\p{L}])extra(?!\p{L})/iu, "Extra"],
+    [/(?:^|[^\p{L}])ep[ií]l[oi]go(?!\p{L})/iu, "Epílogo"],
+];
+// "Título ll Capítulo 1": segunda parte, escrita con dos eles
+const PART_TWO = /(?:^|[^\p{L}])ll(?!\p{L})/iu;
+
 // Palabras que se mantienen en minúscula al normalizar títulos EN MAYÚSCULAS
 const LOWERCASE_WORDS = new Set([
     "a", "al", "ante", "con", "contra", "de", "del", "e", "el", "en", "entre",
@@ -57,6 +69,13 @@ interface CatalogEntry {
     title: string;
     cover: string;
     group: string;
+}
+
+// Enlace a un capítulo en la página índice de una novela
+interface IndexLink {
+    chapterId: string;
+    text: string;
+    volume?: number;
 }
 
 interface BlogEntry {
@@ -124,8 +143,9 @@ export class TopcurExtension implements TopcurImplementation {
     private async fetchEntry(
         kind: "pages" | "posts",
         path: string,
+        blog = WEB_URL,
     ): Promise<BlogEntry | undefined> {
-        const url = `${WEB_URL}/feeds/${kind}/default?alt=json&max-results=1&path=${path}`;
+        const url = `${blog}/feeds/${kind}/default?alt=json&max-results=1&path=${path}`;
         const [response, data] = await Application.scheduleRequest({ url, method: "GET" });
         if (!isOk(response.status)) {
             throw new HttpStatusError(response.status, url, `La petición falló (${response.status}): ${path}`);
@@ -246,11 +266,14 @@ export class TopcurExtension implements TopcurImplementation {
         return match?.[1];
     }
 
+    // Ruta de la entrada sin ".html". Las del segundo blog llevan su nombre delante, porque hay
+    // rutas que existen en los dos.
     private postIdFromUrl(href: string): string | undefined {
         const match = (href || "").match(
-            /animerikosuper\.blogspot\.com\/(\d{4}\/\d{2}\/[^/?#]+?)\.html/,
+            /(animerikosuper|animeshoy12)\.blogspot\.com\/(\d{4}\/\d{2}\/[^/?#]+?)\.html/,
         );
-        return match?.[1];
+        if (!match) return undefined;
+        return match[1] === SECOND_BLOG ? `${SECOND_BLOG}/${match[2]}` : match[2];
     }
 
     // ---- catálogo ----
@@ -337,7 +360,9 @@ export class TopcurExtension implements TopcurImplementation {
     // La cabecera de la página (todo lo anterior al primer enlace de capítulo)
     // trae portada, títulos alternativos y sinopsis.
     private headerHtml(content: string): string {
-        const firstChapter = content.search(/href=["'][^"']*animerikosuper\.blogspot\.com\/\d{4}\//);
+        const firstChapter = content.search(
+            /href=["'][^"']*(?:animerikosuper|animeshoy12)\.blogspot\.com\/\d{4}\//,
+        );
         return firstChapter > 0 ? content.slice(0, firstChapter) : content.slice(0, 6000);
     }
 
@@ -414,23 +439,18 @@ export class TopcurExtension implements TopcurImplementation {
 
     // ---- capítulos ----
 
-    // El número va en el texto del enlace ("... Capitulo 400"); la URL no sirve,
-    // las entradas recientes acaban en sufijos de Blogger (…_58.html).
-    private chapterNumber(text: string, chapterId: string, fallback: number): number {
-        const fromText = text.match(/cap[ií]tulos?\s*[:#-]?\s*(\d+(?:[.,]\d+)?)/i);
-        if (fromText) return parseFloat(fromText[1]!.replace(",", "."));
-
-        const fromUrl = chapterId.match(/-(\d+(?:\.\d+)?)$/);
-        if (fromUrl) return parseFloat(fromUrl[1]!);
-
-        return fallback;
+    private linkText(html: string): string {
+        return html
+            .replace(/<[^>]+>/g, "")
+            .replace(/&nbsp;|\u00a0/g, " ")
+            .replace(/\s+/g, " ")
+            .trim();
     }
 
-    async getChapters(sourceManga: SourceManga): Promise<Chapter[]> {
-        const entry = await this.getNovelPage(sourceManga.mangaId);
-
-        const chapters: Chapter[] = [];
-        const seen = new Set<string>();
+    // Enlaces a capítulos del índice, en el orden en que aparecen.
+    private indexLinks(content: string): IndexLink[] {
+        const links: IndexLink[] = [];
+        const byId = new Map<string, IndexLink>();
 
         // Algunas novelas se ordenan por volúmenes y reinician la numeración en
         // cada uno. Se recorren enlaces y cabeceras "VOLUMEN N" en un solo paso
@@ -440,48 +460,135 @@ export class TopcurExtension implements TopcurImplementation {
         const token = /<a\b[^>]*?href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>|volumen\s*(?:<[^>]+>\s*)*(\d+)/gi;
 
         let volume: number | undefined;
+        let previous: IndexLink | undefined;
+        let previousEnd = 0;
         let match: RegExpExecArray | null;
 
-        while ((match = token.exec(entry.content)) !== null) {
+        while ((match = token.exec(content)) !== null) {
+            const gap = this.linkText(content.slice(previousEnd, match.index));
+            previousEnd = token.lastIndex;
             if (match[3] !== undefined) {
                 volume = parseInt(match[3], 10);
+                previous = undefined;
                 continue;
             }
 
             const chapterId = this.postIdFromUrl(match[1] ?? "");
-            if (!chapterId || seen.has(chapterId)) continue;
-            seen.add(chapterId);
+            const text = this.linkText(match[2] ?? "");
+            let link = chapterId ? byId.get(chapterId) : undefined;
+            if (link) {
+                // Un número puede venir partido en dos enlaces seguidos al mismo capítulo ("6" y "6" → 66).
+                if (link === previous && !gap) link.text += text;
+                else if (!link.text) link.text = text;
+            } else if (chapterId) {
+                link = { chapterId, text, volume };
+                byId.set(chapterId, link);
+                links.push(link);
+            }
+            previous = link;
+        }
+        return links;
+    }
 
-            const text = (match[2] ?? "")
-                .replace(/<[^>]+>/g, " ")
-                .replace(/ /g, " ")
-                .replace(/\s+/g, " ")
-                .trim();
-            const chapNum = this.chapterNumber(text, chapterId, chapters.length + 1);
+    // El número va en el texto del enlace ("... Capitulo 400", "652 - 653 - 654", "96.2"); la URL
+    // solo sirve de respaldo: pierde el punto decimal y las entradas recientes acaban en sufijos
+    // de Blogger (…_58.html).
+    private chapterNumber(link: IndexLink): number | undefined {
+        const match =
+            link.text.match(/cap[ií]tulos?\s*[:#-]?\s*(\d+(?:[.,]\d+)?)/i) ??
+            link.text.match(/(\d+(?:[.,]\d+)?)/) ??
+            link.chapterId.match(/-(\d+(?:\.\d+)?)$/);
+        return match ? parseFloat(match[1]!.replace(",", ".")) : undefined;
+    }
 
-            // Prólogos, epílogos y extras no llevan número: etiquetarlos como
-            // "Capítulo N" con un número inventado sería engañoso.
-            const special = `${text} ${chapterId}`.match(/(pr[óo]logo|ep[íi]logo|extra)/i)?.[1];
-            const label = special
-                ? special.charAt(0).toUpperCase() + special.slice(1).toLowerCase()
-                : `Capítulo ${chapNum}`;
-
-            chapters.push({
-                chapterId,
-                sourceManga,
-                title: volume === undefined ? label : `Vol. ${volume} · ${label}`,
-                chapNum,
-                volume,
-                langCode: "es",
-            });
+    // Posiciones de los capítulos de la historia principal: la serie creciente más larga. Deja fuera
+    // las erratas del índice y los bloques que vuelven a empezar en 1.
+    private mainSequence(numbers: (number | undefined)[]): Set<number> {
+        const length: number[] = [];
+        const previous: number[] = [];
+        let end = -1;
+        for (const [i, number] of numbers.entries()) {
+            length[i] = 0;
+            if (number === undefined) continue;
+            length[i] = 1;
+            for (let j = 0; j < i; j++) {
+                if (length[j]! >= length[i]! && numbers[j]! < number) {
+                    length[i] = length[j]! + 1;
+                    previous[i] = j;
+                }
+            }
+            const best = length[end] ?? 0;
+            if (length[i]! > best || (length[i] === best && number < numbers[end]!)) end = i;
         }
 
-        if (chapters.length === 0) {
+        const main = new Set<number>();
+        for (let i: number | undefined = end; i !== undefined && i >= 0; i = previous[i]) main.add(i);
+        return main;
+    }
+
+    // Lo que no es de la historia principal se titula con el nombre de su bloque y el número que
+    // lleva en él. El texto del enlace manda sobre la URL.
+    private sideTitle(link: IndexLink, number: number | undefined, labels: typeof SIDE_LABELS): string {
+        const labelIn = (text: string) => labels.find(([pattern]) => pattern.test(text))?.[1];
+        const label = labelIn(link.text) ?? labelIn(link.chapterId);
+        if (number === undefined) return label ?? "Extra";
+        return `${label ?? (PART_TWO.test(link.chapterId) ? "Parte II · Capítulo" : "Extra · Capítulo")} ${number}`;
+    }
+
+    // Numera los capítulos de un volumen (o de toda la novela, si no va por volúmenes).
+    private numberChapters(links: IndexLink[], labels: typeof SIDE_LABELS, sourceManga: SourceManga): Chapter[] {
+        // undefined: extras, epílogos… y lo que no lleva número
+        const numbers = links.map((link) =>
+            labels.some(([pattern]) => pattern.test(link.text)) ? undefined : this.chapterNumber(link),
+        );
+        const main = this.mainSequence(numbers);
+        const first = numbers[Math.min(...main)] ?? 0;
+        const final = numbers[Math.max(...main)] ?? 0;
+
+        // El índice va en orden de lectura, pero los extras y las segundas partes vuelven a empezar en 1:
+        // ordenados por número se mezclarían con el 1, el 2 y el 3 de la historia principal. Se numeran justo
+        // detrás del capítulo al que siguen (256.01, 256.02…). Un número fuera del rango de la historia
+        // principal (una errata, un enlace al último capítulo encima de la lista) no choca y se respeta.
+        let last: number | undefined;
+        const chapters = links.map((link, i): Chapter => {
+            const own = numbers[i];
+            const number = own ?? this.chapterNumber(link);
+            let title = this.sideTitle(link, number, labels);
+            let chapNum = last === undefined ? (number ?? 0) : Math.round((last + 0.01) * 100) / 100;
+            if (own !== undefined && (main.has(i) || own < first || own > final)) {
+                title = `Capítulo ${own}`;
+                chapNum = own;
+            }
+            if (own === undefined || (own >= first && own <= final)) last = chapNum;
+            if (/pr[óo]logo/i.test(`${link.text} ${link.chapterId}`)) title = "Prólogo";
+
+            return {
+                chapterId: link.chapterId,
+                sourceManga,
+                title: link.volume === undefined ? title : `Vol. ${link.volume} · ${title}`,
+                chapNum,
+                volume: link.volume,
+                langCode: "es",
+            };
+        });
+        return chapters.sort((a, b) => a.chapNum - b.chapNum);
+    }
+
+    async getChapters(sourceManga: SourceManga): Promise<Chapter[]> {
+        const entry = await this.getNovelPage(sourceManga.mangaId);
+        const links = this.indexLinks(entry.content);
+        if (links.length === 0) {
             throw new Error(`No se encontraron capítulos para ${sourceManga.mangaId}`);
         }
 
-        chapters.sort((a, b) => b.chapNum - a.chapNum);
-        return chapters;
+        // Una etiqueta que sale en casi todos los enlaces es del título de la novela ("… Love Story")
+        const labels = SIDE_LABELS.filter(
+            ([pattern]) => links.filter((l) => pattern.test(`${l.text} ${l.chapterId}`)).length < links.length * 0.9,
+        );
+        const volumes = [...new Set(links.map((link) => link.volume))];
+        return volumes
+            .flatMap((volume) => this.numberChapters(links.filter((l) => l.volume === volume), labels, sourceManga))
+            .reverse();
     }
 
     // ---- lector de novela ----
@@ -605,7 +712,9 @@ export class TopcurExtension implements TopcurImplementation {
     }
 
     async getChapterDetails(chapter: Chapter): Promise<ChapterDetails> {
-        const entry = await this.fetchEntry("posts", `/${chapter.chapterId}.html`);
+        const path = chapter.chapterId.replace(`${SECOND_BLOG}/`, "");
+        const blog = path === chapter.chapterId ? WEB_URL : `https://${SECOND_BLOG}.blogspot.com`;
+        const entry = await this.fetchEntry("posts", `/${path}.html`, blog);
         if (!entry) throw new Error(`No se encontró el capítulo: ${chapter.chapterId}`);
 
         const body = this.sanitizeChapterHtml(entry.content);
@@ -638,7 +747,8 @@ export class TopcurExtension implements TopcurImplementation {
         query: SearchQuery<Metadata>,
         _metadata: Metadata | undefined,
     ): Promise<PagedResults<SearchResultItem>> {
-        const term = this.normalize(query.title ?? "");
+        // El teclado deja un espacio al final cuando autocompleta
+        const term = this.normalize(query.title ?? "").replace(/\s+/g, " ").trim();
         const catalog = await this.getCatalog();
 
         const items: SearchResultItem[] = catalog

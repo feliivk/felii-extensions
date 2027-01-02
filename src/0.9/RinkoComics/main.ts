@@ -57,6 +57,10 @@ const LIST_SECTIONS: Record<string, { title: string; sort: string; type: Discove
 
 interface RinkoMetadata {
     page?: number;
+    // Formas del texto buscado a las que aún les quedan páginas
+    terms?: string[];
+    // Series ya mostradas: una misma puede salir por las dos formas, en páginas distintas
+    seen?: string[];
 }
 
 interface RinkoSearchMetadata {
@@ -208,6 +212,10 @@ export class RinkoComicsExtension implements RinkoComicsImplementation {
         if (cached && cached.expiry > now) return cached.data;
 
         const data = await this.fetchText(this.seriesUrl(mangaId));
+        // Un aviso de mantenimiento también responde 200: saldría como una serie sin capítulos
+        if (!/id=["']cw(?:Chapters|Synopsis)["']/.test(data)) {
+            throw new Error("Rinko Comics no mostró la ficha de la serie; vuelve a intentarlo.");
+        }
         if (this.seriesCache.size >= SERIES_CACHE_MAX) this.seriesCache.clear();
         this.seriesCache.set(mangaId, { data, expiry: now + SERIES_CACHE_TTL });
         return data;
@@ -494,8 +502,16 @@ export class RinkoComicsExtension implements RinkoComicsImplementation {
                 } catch {
                     throw new Error(`Respuesta inesperada al cargar capítulos de ${sourceManga.mangaId}`);
                 }
-                const part = json?.success ? (json.data?.html ?? "").trim() : "";
-                const count = Number(json?.data?.count ?? 0);
+                // El final de la lista llega como success con count 0. Sin success es un fallo, quizá por un
+                // nonce caducado en la ficha guardada, y la lista quedaría cortada sin aviso.
+                if (json?.success !== true) {
+                    this.seriesCache.delete(sourceManga.mangaId);
+                    throw new Error(
+                        `Rinko Comics no devolvió todos los capítulos de ${sourceManga.mangaId}; vuelve a intentarlo.`,
+                    );
+                }
+                const part = (json.data?.html ?? "").trim();
+                const count = Number(json.data?.count ?? 0);
                 if (!part || !count) break;
                 chapters.push(...this.parseChapterItems(part, sourceManga, seen));
                 offset += count;
@@ -529,23 +545,37 @@ export class RinkoComicsExtension implements RinkoComicsImplementation {
         query: SearchQuery<Metadata>,
         metadata: Metadata | undefined,
     ): Promise<PagedResults<SearchResultItem>> {
-        const page = (metadata as RinkoMetadata | undefined)?.page ?? 1;
         const genre = (query.metadata as RinkoSearchMetadata | undefined)?.genre ?? "";
         const term = (query.title ?? "").trim();
+        // El sitio distingue ' de ’, unos títulos llevan una y otros la otra, y el teclado del iPhone
+        // escribe la segunda: se buscan las dos formas.
+        const forms = [...new Set([term.replace(/[’‘]/g, "'"), term.replace(/['‘]/g, "’")])];
+        const { page = 1, terms = forms, seen = [] } = (metadata as RinkoMetadata | undefined) ?? {};
 
-        const html = await this.fetchText(
-            this.listUrl(page, { q: term, "genres[]": genre, sort: term ? "az" : "views" }),
-        );
+        const items = new Map<string, SearchResultItem>();
+        const pending: string[] = [];
+        for (const q of terms) {
+            const html = await this.fetchText(
+                this.listUrl(page, { q, "genres[]": genre, sort: term ? "az" : "views" }),
+            );
+            for (const t of this.parseList(html)) {
+                if (seen.includes(t.mangaId)) continue;
+                items.set(t.mangaId, {
+                    mangaId: t.mangaId,
+                    title: t.title,
+                    imageUrl: t.imageUrl,
+                    subtitle: t.subtitle,
+                    contentRating: ContentRating.MATURE,
+                });
+            }
+            if (this.hasNextListPage(html, page)) pending.push(q);
+        }
 
-        const items: SearchResultItem[] = this.parseList(html).map((t) => ({
-            mangaId: t.mangaId,
-            title: t.title,
-            imageUrl: t.imageUrl,
-            subtitle: t.subtitle,
-            contentRating: ContentRating.MATURE,
-        }));
-
-        return { items, metadata: this.hasNextListPage(html, page) ? { page: page + 1 } : undefined };
+        return {
+            items: [...items.values()],
+            metadata:
+                pending.length > 0 ? { page: page + 1, terms: pending, seen: [...seen, ...items.keys()] } : undefined,
+        };
     }
 
     // ---- discover ----

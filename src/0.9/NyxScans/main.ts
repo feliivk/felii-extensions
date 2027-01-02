@@ -33,6 +33,7 @@ import {
 
 import * as cheerio from "cheerio";
 
+import { AdultLookup } from "../shared/adult";
 import { fallbackCover, HostPolicy, HttpStatusError, isCloudflareChallenge, isOk } from "../shared/net";
 import { readerPages } from "../shared/reader";
 import { ShieldCookies, siteRequestHeaders, withHeaders } from "../shared/shield";
@@ -67,6 +68,7 @@ const HOME_OTHER_KEYS = ["latestNovelPosts", "publishedCollections", "firstHeroI
 // Sección servida por la API (orden por visitas totales), no por el estado del home.
 const MOST_VIEWED_ID = "mostViewed";
 const MOST_VIEWED_PER_PAGE = 30;
+const SEARCH_PER_PAGE = 30;
 
 // --- NSFW (+18) setting ---
 // Series are flagged via genres (Adult / Mature / Ecchi...). Defaults to the
@@ -201,7 +203,8 @@ type ApiChapter = {
     isAccessible?: boolean;
 };
 
-type HomeTile = { mangaId: string; title: string; imageUrl: string; isAdult: boolean };
+// isAdult undefined: el home no dice los géneros de la serie (ver parseHomeSection).
+type HomeTile = { mangaId: string; title: string; imageUrl: string; isAdult: boolean | undefined };
 
 export class NyxScansExtension implements NyxScansImplementation {
     requestManager = new NyxScansInterceptor("main");
@@ -216,6 +219,11 @@ export class NyxScansExtension implements NyxScansImplementation {
     private pageCache = new Map<string, { data: string; expiry: number }>();
     // Descargas de página en curso: varias secciones del home se piden a la vez.
     private pagePending = new Map<string, Promise<string>>();
+    private adultLookup = new AdultLookup(async (params) => {
+        const json = await this.fetchJson<{ posts?: any[] }>(`${API_URL}/api/query?${params}`);
+        if (!Array.isArray(json?.posts)) throw new Error("Nyx Scans: unexpected series list response");
+        return json.posts.map((p) => ({ mangaId: this.toSafeId(String(p?.slug)), isAdult: this.postIsAdult(p) }));
+    });
 
     async initialise(): Promise<void> {
         // El almacén de cookies va antes: también guarda la del escudo, que puede estar caducada,
@@ -301,8 +309,17 @@ export class NyxScansExtension implements NyxScansImplementation {
         return data;
     }
 
-    private getSeriesHTML(mangaId: string): Promise<string> {
-        return this.getPageState(`/series/${this.pathSegment(mangaId)}`);
+    // Página de la serie con su post ya localizado.
+    private async getSeriesPage(mangaId: string): Promise<{ data: string; id: number; block: string }> {
+        const path = `/series/${this.pathSegment(mangaId)}`;
+        const data = await this.getPageState(path);
+        const { id, block } = this.findSeriesPost(data, mangaId);
+        if (!id) {
+            // Un 200 sin la serie no es su página: fuera de la caché, para que el reintento la pida de nuevo.
+            this.pageCache.delete(path);
+            throw new Error("Nyx Scans: the series page did not load as expected, try again later");
+        }
+        return { data, id, block };
     }
 
     // ---- utils ----
@@ -479,9 +496,8 @@ export class NyxScansExtension implements NyxScansImplementation {
     // ---- manga details ----
 
     async getMangaDetails(mangaId: string): Promise<SourceManga> {
-        const data = await this.getSeriesHTML(mangaId);
+        const { data, block } = await this.getSeriesPage(mangaId);
         const $ = cheerio.load(data);
-        const { block } = this.findSeriesPost(data, mangaId);
 
         const title =
             this.strField(block, "postTitle")?.trim() ||
@@ -551,7 +567,8 @@ export class NyxScansExtension implements NyxScansImplementation {
             const json = await this.fetchJson<{ post?: { chapters?: ApiChapter[] }; totalChapterCount?: number }>(
                 `${API_URL}/api/chapters?postId=${postId}${skip}`,
             );
-            const batch = json?.post?.chapters ?? [];
+            const batch = json?.post?.chapters;
+            if (!Array.isArray(batch)) throw new Error("Nyx Scans: unexpected chapter list response");
             if (batch.length === 0) break;
             all.push(...batch);
             const total = json?.totalChapterCount ?? 0;
@@ -560,32 +577,15 @@ export class NyxScansExtension implements NyxScansImplementation {
         return all;
     }
 
-    // Capítulos embebidos en la página (sin fechas): {number:N,slug:"chapter-..."}
-    // y los objetos completos de initialChapters ({id:N,slug:"chapter-...",number:N}).
-    private parsePageChapters(data: string): { slug: string; number: number }[] {
-        const out: { slug: string; number: number }[] = [];
-        const re = /\{(?:number:([\d.]+),slug:"(chapter-[A-Za-z0-9_.-]+)"|id:\d+,slug:"(chapter-[A-Za-z0-9_.-]+)",number:([\d.]+))/g;
-        let m: RegExpExecArray | null;
-        while ((m = re.exec(data)) !== null) {
-            const slug = m[2] ?? m[3] ?? "";
-            const number = parseFloat(m[1] ?? m[4] ?? "");
-            if (slug) out.push({ slug, number: Number.isFinite(number) ? number : 0 });
-        }
-        return out;
-    }
-
     async getChapters(sourceManga: SourceManga): Promise<Chapter[]> {
-        const data = await this.getSeriesHTML(sourceManga.mangaId);
-        const { id: postId } = this.findSeriesPost(data, sourceManga.mangaId);
+        const { id: postId } = await this.getSeriesPage(sourceManga.mangaId);
 
         const chapters: Chapter[] = [];
         const seen = new Set<string>();
 
         // Un fallo de la API (Cloudflare, HTTP, JSON inválido) se propaga: lo embebido en
         // la página es una lista parcial, sin fechas ni marca de bloqueo.
-        const apiChapters: ApiChapter[] = postId ? await this.fetchApiChapters(postId) : [];
-
-        for (const ch of apiChapters) {
+        for (const ch of await this.fetchApiChapters(postId)) {
             const slug = ch.slug;
             if (typeof slug !== "string" || !slug || seen.has(slug)) continue;
             // Capítulos de pago/bloqueados: el lector solo muestra la pantalla de compra.
@@ -599,21 +599,6 @@ export class NyxScansExtension implements NyxScansImplementation {
                 publishDate: ch.createdAt ? new Date(ch.createdAt) : undefined,
                 langCode: "en",
             });
-        }
-
-        // Sin id de post, o si la API responde sin capítulos, se cae a lo que haya embebido
-        // en la página. No si la API los devolvió todos bloqueados: saldrían sin esa marca.
-        if (apiChapters.length === 0) {
-            for (const ch of this.parsePageChapters(data)) {
-                if (seen.has(ch.slug)) continue;
-                seen.add(ch.slug);
-                chapters.push({
-                    chapterId: ch.slug,
-                    sourceManga,
-                    chapNum: ch.number,
-                    langCode: "en",
-                });
-            }
         }
 
         chapters.sort((a, b) => b.chapNum - a.chapNum);
@@ -637,19 +622,24 @@ export class NyxScansExtension implements NyxScansImplementation {
 
     async getSearchResults(
         query: SearchQuery<Metadata>,
-        _metadata: Metadata | undefined,
+        metadata: Metadata | undefined,
     ): Promise<PagedResults<SearchResultItem>> {
+        const page = (metadata as { page?: number } | undefined)?.page ?? 1;
         const term = encodeURIComponent(query.title ?? "");
-        const json = await this.fetchJson<{ posts?: any[] }>(`${API_URL}/api/query?searchTerm=${term}&perPage=30`);
+        const json = await this.fetchJson<{ posts?: any[]; totalCount?: number }>(
+            `${API_URL}/api/query?searchTerm=${term}&perPage=${SEARCH_PER_PAGE}&page=${page}`,
+        );
+        const posts = json?.posts ?? [];
 
         const showNsfw = getShowNsfw();
         const items: SearchResultItem[] = [];
-        for (const post of json?.posts ?? []) {
+        for (const post of posts) {
             if (!showNsfw && this.postIsAdult(post)) continue;
             const item = this.searchItemFromPost(post);
             if (item) items.push(item);
         }
-        return { items, metadata: undefined };
+        const hasNext = posts.length > 0 && page * SEARCH_PER_PAGE < (json?.totalCount ?? 0);
+        return { items, metadata: hasNext ? { page: page + 1 } : undefined };
     }
 
     // ---- discover ----
@@ -703,8 +693,12 @@ export class NyxScansExtension implements NyxScansImplementation {
         if (section.id === MOST_VIEWED_ID) return this.getMostViewed(metadata);
 
         const data = await this.getPageState("/");
-        const showNsfw = getShowNsfw();
-        const tiles = this.parseHomeSection(data, section.id).filter((t) => showNsfw || !t.isAdult);
+        let tiles = this.parseHomeSection(data, section.id);
+        if (!getShowNsfw()) {
+            // Si se muestra lo +18 no se averigua: serían peticiones de más solo por la etiqueta.
+            await this.adultLookup.fill(tiles);
+            tiles = tiles.filter((t) => t.isAdult === false);
+        }
 
         const items: DiscoverSectionItem[] = tiles.map((t) => {
             const base = {
@@ -757,12 +751,14 @@ export class NyxScansExtension implements NyxScansImplementation {
             if (this.isNovel(this.strField(block, "seriesType"), /[{,]isNovel:!0/.test(block))) continue;
             seen.add(slug);
 
-            const isAdult = this.genreNames(block).some((g) => ADULT_GENRE_RE.test(g));
+            const genres = this.genreNames(block);
+            // En Popular Today y similares los géneros llegan sin nombre: genres:[{id:void 0,name:void 0,...
+            const unnamed = genres.length === 0 && block.includes("genres:[{");
             out.push({
                 mangaId: slug,
                 title,
                 imageUrl: this.httpsOr(this.strField(block, "featuredImage"), FALLBACK_COVER),
-                isAdult,
+                isAdult: unnamed ? undefined : genres.some((g) => ADULT_GENRE_RE.test(g)),
             });
         }
         return out;

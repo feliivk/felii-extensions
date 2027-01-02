@@ -1,5 +1,5 @@
 {
-  "buildTime": "2026-12-28T00:32:46.202Z",
+  "buildTime": "2027-01-02T17:57:23.206Z",
   "builtWith": {
     "toolchain": "1.0.0-alpha.92",
     "types": "1.0.0-alpha.92"
@@ -12,7 +12,7 @@
     {
       "name": "AsuraScans",
       "description": "Read manhwa from Asura Scans (asurascans.com)",
-      "version": "1.0.5",
+      "version": "1.0.6",
       "icon": "icon.png",
       "language": "en",
       "contentRating": "MATURE",
@@ -40,7 +40,7 @@
     {
       "name": "HiveToons",
       "description": "Read webtoons from HiveToons (hivetoons.org)",
-      "version": "1.3.3",
+      "version": "1.3.4",
       "icon": "icon.png",
       "language": "en",
       "contentRating": "MATURE",
@@ -97,7 +97,7 @@
     {
       "name": "ManhwaWeb",
       "description": "Lectura directa desde ManhwaWeb con API rápida",
-      "version": "1.2.5",
+      "version": "1.2.6",
       "icon": "icon.png",
       "language": "es",
       "contentRating": "MATURE",
@@ -164,7 +164,7 @@
     {
       "name": "Nyx Scans",
       "description": "Read webtoons from Nyx Scans (nyxscans.com)",
-      "version": "1.1.0",
+      "version": "1.1.1",
       "icon": "icon.png",
       "language": "en",
       "contentRating": "MATURE",
@@ -193,7 +193,7 @@
     {
       "name": "Olympus",
       "description": "Lectura desde Olympus Scanlation (olympusxyz.com)",
-      "version": "1.0.7",
+      "version": "1.0.8",
       "icon": "icon.png",
       "language": "es",
       "contentRating": "MATURE",
@@ -220,7 +220,7 @@
     {
       "name": "Rinko Comics",
       "description": "Manhwas en inglés de Rinko Comics (rinkocomics.com)",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "icon": "icon.png",
       "language": "en",
       "contentRating": "MATURE",
@@ -248,7 +248,7 @@
     {
       "name": "Topcur Traducciones",
       "description": "Novelas ligeras en español de Topcur (animerikosuper.blogspot.com)",
-      "version": "1.0.5",
+      "version": "1.0.6",
       "icon": "icon.png",
       "language": "es",
       "contentRating": "MATURE",
@@ -280,7 +280,7 @@
     {
       "name": "VortexScans",
       "description": "Read webtoons from VortexScans (vortexscans.org)",
-      "version": "1.3.3",
+      "version": "1.3.4",
       "icon": "icon.png",
       "language": "en",
       "contentRating": "MATURE",
@@ -308,7 +308,7 @@
     {
       "name": "Webtoons",
       "description": "Webtoons oficial (webtoons.com) — ES/EN configurable en ajustes",
-      "version": "1.1.1",
+      "version": "1.1.2",
       "icon": "icon.png",
       "language": "multi",
       "contentRating": "MATURE",
@@ -336,7 +336,7 @@
     {
       "name": "ZonaTMO",
       "description": "Lectura desde ZonaTMO (zonatmo.org)",
-      "version": "1.2.1",
+      "version": "1.2.2",
       "icon": "icon.png",
       "language": "es",
       "contentRating": "MATURE",

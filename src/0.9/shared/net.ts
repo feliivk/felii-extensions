@@ -189,6 +189,18 @@ export function isOk(status: number): boolean {
 }
 
 /**
+ * URL con los espacios, tildes y signos codificados. Lo que ya venga codificado ("012%20(1).webp")
+ * se deja igual: codificarlo otra vez daría %2520 y el servidor respondería 404.
+ */
+export function encodeUrl(url: string): string {
+    try {
+        return encodeURI(url).replace(/%25([0-9A-F]{2})/gi, "%$1");
+    } catch {
+        return url; // texto que no se puede codificar: que falle esa imagen y no la lista entera
+    }
+}
+
+/**
  * Respuesta HTTP no 2xx. Las fuentes la lanzan en lugar de analizar el cuerpo de
  * una página de error como si fuera contenido (ficha falsa, lista de capítulos vacía).
  */

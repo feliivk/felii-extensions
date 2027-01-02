@@ -405,6 +405,14 @@ export class ZonaTMOExtension implements ZonaTMOImplementation {
 
     // ---- chapters ----
 
+    // Fecha exacta de una subida ("21/04/2026"). Al mediodía UTC: a medianoche, en América
+    // saldría el día anterior. Las de hoy no pueden quedar en el futuro.
+    private parseUploadDate(text: string): Date | undefined {
+        const m = text.match(/\b(\d{2})\/(\d{2})\/(\d{4})\b/);
+        if (!m) return undefined;
+        return new Date(Math.min(Date.UTC(Number(m[3]), Number(m[2]) - 1, Number(m[1]), 12), Date.now()));
+    }
+
     async getChapters(sourceManga: SourceManga): Promise<Chapter[]> {
         const html = await this.getSeriesHTML(sourceManga.mangaId);
         const $ = cheerio.load(html);
@@ -415,10 +423,13 @@ export class ZonaTMOExtension implements ZonaTMOImplementation {
         $("li.upload-link").each((_i, el) => {
             const row = $(el);
 
-            // Enlace de lectura → id del upload
-            const href = row.find('a[href*="/view_uploads/"]').first().attr("href") || "";
-            const uploadId = href.split("/").filter(Boolean).pop() || "";
-            if (!uploadId || seen.has(uploadId)) return;
+            // Enlaces de lectura → id y bloque de cada subida. Un capítulo puede tener varias (de
+            // otro grupo, o repetida porque a la primera le faltan páginas): se listan todas.
+            const uploads = new Map<string, ReturnType<typeof row.parent>>();
+            row.find('a[href*="/view_uploads/"]').each((_j, a) => {
+                const uploadId = ($(a).attr("href") || "").split("/").filter(Boolean).pop() || "";
+                if (uploadId && !uploads.has(uploadId)) uploads.set(uploadId, $(a).parent());
+            });
 
             // Número de capítulo (attr data-chapter-number, fallback al texto)
             let chapNum = parseFloat(row.attr("data-chapter-number") || "");
@@ -428,18 +439,23 @@ export class ZonaTMOExtension implements ZonaTMOImplementation {
                 chapNum = numText ? parseFloat(numText) : 0;
             }
 
-            // Fecha relativa ("1 month ago")
-            const publishDate = this.parseRelativeDate(row.find(".chapter-row-date").first().text());
+            // Fecha relativa ("1 month ago"): solo si la subida no trae la suya
+            const relativeDate = this.parseRelativeDate(row.find(".chapter-row-date").first().text());
 
-            seen.add(uploadId);
-            chapters.push({
-                chapterId: uploadId,
-                sourceManga,
-                title: nameText || undefined,
-                chapNum: chapNum || 0,
-                publishDate,
-                langCode: "es",
-            });
+            for (const [uploadId, block] of uploads) {
+                if (seen.has(uploadId)) continue;
+                seen.add(uploadId);
+                const group = block.find('a[href*="/groups/"]').first().text().trim();
+                chapters.push({
+                    chapterId: uploadId,
+                    sourceManga,
+                    title: nameText || undefined,
+                    chapNum: chapNum || 0,
+                    version: group || (uploads.size > 1 ? "Sin grupo" : undefined),
+                    publishDate: this.parseUploadDate(block.text()) ?? relativeDate,
+                    langCode: "es",
+                });
+            }
         });
 
         chapters.sort((a, b) => b.chapNum - a.chapNum);

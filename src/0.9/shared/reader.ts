@@ -1,6 +1,8 @@
 // Lector del CMS que comparten VortexScans, HiveToons y NyxScans.
 import type { CheerioAPI } from "cheerio";
 
+import { encodeUrl } from "./net";
+
 // Cada página es una <figure class="image-container"> dentro del contenedor del lector; exigirla
 // deja fuera los anuncios que el sitio intercala. `data-reader-page-image` es la marca anterior:
 // Vortex y Nyx la quitaron en dic 2026 y HiveToons aún la trae.
@@ -11,7 +13,8 @@ export function readerPages($: CheerioAPI): string[] {
     const pages: string[] = [];
     $(PAGE_IMAGES).each((_i, el) => {
         const src = ($(el).attr("src") || $(el).attr("data-src") || "").trim();
-        if (src.startsWith("https://")) pages.push(src);
+        // Algunas subidas llevan espacios en el nombre ("01 copy.webp")
+        if (src.startsWith("https://")) pages.push(encodeUrl(src));
     });
     return pages;
 }

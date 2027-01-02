@@ -39,12 +39,17 @@ const WWW_URL = "https://www.webtoons.com";
 const MOBILE_URL = "https://m.webtoons.com";
 const THUMB_HOST = "https://webtoon-phinf.pstatic.net";
 const FALLBACK_COVER = fallbackCover("Webtoons");
+const SEARCH_PAGE_SIZE = 20;
 // Hosts propios: el sitio (www/m) y pstatic.net, el CDN de Naver que sirve sus imágenes.
 // Sólo ellos reciben el referer del sitio.
 const HOSTS = new HostPolicy(["webtoons.com", "pstatic.net"]);
 
 const DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const MOBILE_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1";
+
+interface WebtoonsMetadata {
+    start?: number;
+}
 
 // --- Ajuste de idioma ---
 const LANG_STATE_KEY = "webtoons.language";
@@ -249,7 +254,9 @@ export class WebtoonsExtension implements WebtoonsImplementation {
         const json = await this.fetchJson<any>(
             `${MOBILE_URL}/api/v1/webtoon/${sourceManga.mangaId}/episodes?pageSize=99999`,
         );
-        const eps: any[] = json?.result?.episodeList ?? [];
+        // Para una serie retirada la API responde 200 con "result": null
+        const eps = json?.result?.episodeList;
+        if (!Array.isArray(eps)) throw new Error("Webtoons ya no ofrece esta serie o no respondió bien.");
 
         const chapters: Chapter[] = [];
         const seen = new Set<string>();
@@ -266,12 +273,29 @@ export class WebtoonsExtension implements WebtoonsImplementation {
                 title: (ep?.episodeTitle ?? "").trim() || undefined,
                 chapNum: parseFloat(String(epNo)) || 0,
                 publishDate: ep?.exposureDateMillis ? new Date(ep.exposureDateMillis) : undefined,
-                langCode: getLanguage(),
+                // El idioma es el de la serie, no el del ajuste: puede haber guardadas de los dos
+                langCode: link.match(/^\/(en|es)\//)?.[1] ?? getLanguage(),
             });
         }
 
         chapters.sort((a, b) => b.chapNum - a.chapNum);
         return chapters;
+    }
+
+    // Los "motion toon" (con sonido y animación) no traen imágenes en la página, sino la dirección de un
+    // JSON con sus viñetas. Se leen como una tira normal.
+    private async motionPages(html: string): Promise<string[]> {
+        const documentUrl = html.match(/documentURL:\s*'([^']+)'/)?.[1];
+        const template = html.match(/stillcut:\s*'([^']+)'/)?.[1];
+        if (!documentUrl || !template) return [];
+        const json = await this.fetchJson<any>(
+            documentUrl.startsWith("http") ? documentUrl : `${WWW_URL}${documentUrl}`,
+        );
+        // Vienen ya en orden de lectura; por nombre, "014-100(10)" quedaría delante de "014-100(2)"
+        const cuts: Record<string, string> = json?.assets?.stillcut ?? {};
+        return Object.values(cuts)
+            .map((file) => template.replace("{=filename}", file))
+            .filter((url) => url.startsWith("https://"));
     }
 
     async getChapterDetails(chapter: Chapter): Promise<ChapterDetails> {
@@ -283,6 +307,7 @@ export class WebtoonsExtension implements WebtoonsImplementation {
             const src = ($(el).attr("data-url") || $(el).attr("src") || "").trim();
             if (src.startsWith("https://")) pages.push(src);
         });
+        if (pages.length === 0) pages.push(...(await this.motionPages(html)));
         // Un capítulo sin páginas se abriría en blanco y sin aviso.
         if (pages.length === 0) throw new Error(`No se encontraron páginas en el capítulo ${chapter.chapterId}`);
 
@@ -293,16 +318,22 @@ export class WebtoonsExtension implements WebtoonsImplementation {
 
     async getSearchResults(
         query: SearchQuery<Metadata>,
-        _metadata: Metadata | undefined,
+        metadata: Metadata | undefined,
     ): Promise<PagedResults<SearchResultItem>> {
         const lang = getLanguage();
         const term = encodeURIComponent(query.title ?? "");
-        const json = await this.fetchJson<any>(`${MOBILE_URL}/${lang}/search/result?keyword=${term}`);
+        const start = (metadata as WebtoonsMetadata | undefined)?.start ?? 1;
+        // Sin searchType solo llega un resumen con 3 series
+        const json = await this.fetchJson<any>(
+            `${MOBILE_URL}/${lang}/search/result?keyword=${term}&searchType=WEBTOON&start=${start}`,
+        );
+        const result = json?.result?.webtoonResult;
+        const found: any[] = result?.titleList ?? [];
 
         const showNsfw = getShowNsfw();
         const items: SearchResultItem[] = [];
         const seen = new Set<string>();
-        for (const t of json?.result?.webtoonResult?.titleList ?? []) {
+        for (const t of found) {
             const id = String(t?.titleNo ?? "");
             if (!id || seen.has(id)) continue;
             if (!showNsfw && t?.unsuitableForChildren) continue;
@@ -318,7 +349,9 @@ export class WebtoonsExtension implements WebtoonsImplementation {
             });
         }
 
-        return { items, metadata: undefined };
+        const next = start + SEARCH_PAGE_SIZE;
+        const hasNext = found.length > 0 && next <= (result?.totalCount ?? 0);
+        return { items, metadata: hasNext ? { start: next } : undefined };
     }
 
     // ---- discover ----

@@ -26,7 +26,7 @@ import {
     TagSection,
     ToggleRow,
 } from "@paperback/types";
-import { fallbackCover, headerOf, HostPolicy, HttpStatusError, isOk } from "../shared/net";
+import { encodeUrl, fallbackCover, headerOf, HostPolicy, HttpStatusError, isOk } from "../shared/net";
 import { emptyPageImage } from "./emptyPage";
 
 // URLs base
@@ -39,6 +39,9 @@ const FALLBACK_COVER = fallbackCover("ManhwaWeb");
 // El CDN (img1mw.xyz, img2mw.xyz) exige el Referer y vive en dominios desechables que
 // pueden cambiar, así que además se aprende el host de cada imagen que devuelve la API.
 const HOSTS = new HostPolicy(["manhwaweb.com", "img1mw.xyz", "img2mw.xyz"], "manhwaweb.imageHosts");
+
+// Obras de "Lo más leído" ya localizadas (ver resolvePopular): { id del enlace: [real_id, 1 si es +18] }
+const POPULAR_STATE_KEY = "manhwaweb.popularIds";
 
 const SEE_CACHE_TTL = 60_000;
 const SEE_CACHE_MAX = 50;
@@ -98,6 +101,21 @@ interface ListItem {
     create?: string | number;
 }
 
+interface LibraryResponse {
+    data?: ListItem[];
+    next?: boolean;
+}
+
+interface ReaderResponse {
+    img?: string[];
+}
+
+interface ManhwaWebMetadata {
+    page?: number;
+    // Texto que dio resultados, si no fue el que escribió el lector
+    text?: string;
+}
+
 interface NuevosResponse {
     utimos_mangas_creados?: ListItem[];
     // Nov 2026: las obras nuevas +18 vienen aparte
@@ -140,8 +158,8 @@ class ManhwaWebSettingsForm extends Form {
                 {
                     id: "contenido",
                     footer:
-                        "Aplica a la búsqueda y a Nuevas Obras (y muestra Nuevas Obras +18). Las secciones Lo más leído y " +
-                        "Nuevos Capítulos no incluyen el dato +18 en la API y no se filtran.",
+                        "Aplica a la búsqueda, a Nuevas Obras y a Lo más leído (y muestra Nuevas Obras +18). La sección " +
+                        "Nuevos Capítulos no incluye el dato +18 en la API y no se filtra.",
                 },
                 [
                     ToggleRow("show_nsfw", {
@@ -278,7 +296,7 @@ export class ManhwaWebExtension implements ManhwaWebImplementation {
     }
 
     private pickImage(item: ListItem): string {
-        const image = item._imagen || item.imagen || item.img || FALLBACK_COVER;
+        const image = encodeUrl(item._imagen || item.imagen || item.img || FALLBACK_COVER);
         HOSTS.learn(image);
         return image;
     }
@@ -331,8 +349,7 @@ export class ManhwaWebExtension implements ManhwaWebImplementation {
         const data = await this.getSee(mangaId);
 
         const title = this.pickTitle(data);
-        const image = data._imagen || FALLBACK_COVER;
-        HOSTS.learn(image);
+        const image = this.pickImage(data);
         const removed = data.copyright ? "ManhwaWeb retiró los capítulos de esta obra por derechos de autor.\n\n" : "";
         const synopsis = removed + (data._sinopsis || "Sin descripción disponible.");
         const author = this.joinCreators(data.autor) || data._extras?.autores?.join(", ") || undefined;
@@ -439,10 +456,10 @@ export class ManhwaWebExtension implements ManhwaWebImplementation {
             .filter((candidate) => !tried.includes(candidate));
     }
 
-    private async fetchReader<T>(ids: string[]): Promise<T | undefined> {
+    private async fetchReader(ids: string[]): Promise<ReaderResponse | undefined> {
         for (const id of ids) {
             try {
-                return await this.fetchJson<T>(`${API_URL}/chapters/see_new/${id}`);
+                return await this.fetchJson<ReaderResponse>(`${API_URL}/chapters/see_new/${id}`);
             } catch (error) {
                 // Solo un 404 significa que esa versión no existe. Cualquier otro fallo (límite
                 // de peticiones, caída del sitio) se muestra tal cual en vez de seguir probando.
@@ -452,21 +469,44 @@ export class ManhwaWebExtension implements ManhwaWebImplementation {
         return undefined;
     }
 
+    // Solo URLs https: descarta cualquier esquema raro que traiga la API
+    private pagesOf(data: ReaderResponse | undefined): string[] {
+        const raw = Array.isArray(data?.img) ? data.img : [];
+        return raw.filter((p) => typeof p === "string" && p.startsWith("https://")).map(encodeUrl);
+    }
+
+    // Sin páginas, o todas en imageshack, que borró las de este sitio
+    private isDead(pages: string[]): boolean {
+        return pages.every((page) => page.startsWith("https://imagizer.imageshack.com/"));
+    }
+
+    // Páginas de otra versión del mismo capítulo que sí se pueda leer. Es un respaldo: si algo
+    // falla no lanza, y queda el resultado de la versión original.
+    private async livePages(chapter: Chapter): Promise<string[] | undefined> {
+        try {
+            for (const id of await this.currentVersionIds(chapter)) {
+                const pages = this.pagesOf(await this.fetchReader([id]));
+                if (!this.isDead(pages)) return pages;
+            }
+        } catch {
+            return undefined;
+        }
+        return undefined;
+    }
+
     async getChapterDetails(chapter: Chapter): Promise<ChapterDetails> {
         // El lector usa /chapters/see_new (img en la raíz). El antiguo /chapters/see ya no
         // existe en el sitio: usarlo de respaldo convertía cualquier fallo en un 404 engañoso.
-        type ReaderResponse = { img?: string[] };
-        let data = await this.fetchReader<ReaderResponse>(this.readerIds(chapter));
-        data ??= await this.fetchReader<ReaderResponse>(await this.currentVersionIds(chapter));
+        let data = await this.fetchReader(this.readerIds(chapter));
+        data ??= await this.fetchReader(await this.currentVersionIds(chapter));
         if (!data) {
             throw new Error(
                 "Este capítulo ya no está en ManhwaWeb (lo borraron o lo resubieron). " +
                     "Actualiza la lista de capítulos de la obra.",
             );
         }
-        const raw = Array.isArray(data.img) ? data.img : [];
-        // Solo URLs https: descarta cualquier esquema raro que traiga la API
-        const pages = raw.filter((p) => typeof p === "string" && p.startsWith("https://"));
+        let pages = this.pagesOf(data);
+        if (this.isDead(pages)) pages = (await this.livePages(chapter)) ?? pages;
         if (pages.length === 0) {
             throw new Error("No se encontraron páginas en este capítulo (puede que el sitio haya cambiado)");
         }
@@ -477,21 +517,59 @@ export class ManhwaWebExtension implements ManhwaWebImplementation {
 
     // ---- search ----
 
+    // erotico: "" = todo, "no" = sin contenido +18
+    private async searchLibrary(text: string, erotico: "" | "no", page = 0): Promise<LibraryResponse> {
+        const term = encodeURIComponent(text);
+        return this.fetchJson<LibraryResponse>(
+            `${API_URL}/manhwa/library?buscar=${term}&estado=&tipo=&erotico=${erotico}&demografia=&order_item=alfabetico&order_dir=desc&page=${page}&generes=`,
+        );
+    }
+
+    private stripAccents(text: string): string {
+        return text
+            .normalize("NFD")
+            .replace(/[\u0300-\u036f]/g, "")
+            .normalize("NFC");
+    }
+
+    private foldTitle(text: string): string {
+        return this.stripAccents(text.toLowerCase()).replace(/\s+/g, " ").trim();
+    }
+
     async getSearchResults(
         query: SearchQuery<Metadata>,
         metadata: Metadata | undefined,
     ): Promise<PagedResults<SearchResultItem>> {
-        const page = (metadata as { page?: number } | undefined)?.page ?? 0;
-        const term = encodeURIComponent(query.title ?? "");
-        // erotico: "" = todo, "no" = sin contenido +18 (según el ajuste de la extensión)
+        const { page = 0, text = (query.title ?? "").trim() } = (metadata as ManhwaWebMetadata | undefined) ?? {};
         const erotico = getShowNsfw() ? "" : "no";
-        const url = `${API_URL}/manhwa/library?buscar=${term}&estado=&tipo=&erotico=${erotico}&demografia=&order_item=alfabetico&order_dir=desc&page=${page}&generes=`;
+        const results = (data: LibraryResponse, used: string): PagedResults<SearchResultItem> => ({
+            items: (data.data ?? []).map((item) => this.searchItemFromItem(item)),
+            metadata: data.next ? { page: page + 1, text: used } : undefined,
+        });
 
-        const data = await this.fetchJson<{ data?: ListItem[]; next?: boolean }>(url);
-        const results = data.data ?? [];
-        const items = results.map((item) => this.searchItemFromItem(item));
+        const data = await this.searchLibrary(text, erotico, page);
+        if (data.data?.length || page > 0 || !text) return results(data, text);
 
-        return { items, metadata: data.next ? { page: page + 1 } : undefined };
+        // El buscador del sitio compara letra por letra, y unos títulos llevan tildes y otros no:
+        // si no sale nada se prueba sin ellas y, después, con las dos palabras más largas,
+        // dejando solo los títulos que contienen lo escrito.
+        const plain = this.stripAccents(text);
+        if (plain !== text) {
+            const retry = await this.searchLibrary(plain, erotico);
+            if (retry.data?.length) return results(retry, plain);
+        }
+        const wanted = this.foldTitle(text);
+        const words = [...new Set(plain.split(/[^\p{L}\p{N}]+/u))]
+            .filter((word) => word.length > 2 && word !== plain)
+            .sort((a, b) => b.length - a.length)
+            .slice(0, 2);
+        for (const word of words) {
+            const found = (await this.searchLibrary(word, erotico)).data?.filter((item) =>
+                [item.the_real_name, item.name_esp].some((name) => this.foldTitle(name ?? "").includes(wanted)),
+            );
+            if (found?.length) return results({ data: found }, text);
+        }
+        return { items: [], metadata: undefined };
     }
 
     // ---- discover ----
@@ -510,6 +588,50 @@ export class ManhwaWebExtension implements ManhwaWebImplementation {
         return sections;
     }
 
+    // Los ítems de "Lo más leído" solo traen el enlace, que lleva el `_id` interno de la obra, y la
+    // ficha responde únicamente al `real_id`. Casi siempre son iguales; en las obras donde no, la
+    // portada daba 404 al tocarla. La biblioteca trae los dos (y el dato +18): se busca cada obra
+    // por su título una sola vez y se guarda mientras siga en la lista.
+    private async resolvePopular(items: ListItem[]): Promise<ListItem[]> {
+        let known: Record<string, [string, number]> = {};
+        try {
+            known = JSON.parse(String(Application.getState(POPULAR_STATE_KEY) ?? "{}")) ?? {};
+        } catch {
+            // Estado ilegible: se vuelve a buscar todo.
+        }
+
+        const current: Record<string, [string, number]> = {};
+        const resolved: ListItem[] = [];
+        let available = true;
+        for (const item of items) {
+            const id = this.getIdFromItem(item);
+            let found = known[id];
+            if (!found && available) {
+                try {
+                    found = await this.findInLibrary(id, this.pickTitle(item).trim());
+                } catch {
+                    // Límite de peticiones o sitio caído: el resto sale con su enlace y se
+                    // busca la próxima vez.
+                    available = false;
+                }
+            }
+            if (found) current[id] = found;
+            resolved.push(found ? { ...item, real_id: found[0], _erotico: found[1] ? "si" : "no" } : item);
+        }
+        Application.setState(JSON.stringify(current), POPULAR_STATE_KEY);
+        return resolved;
+    }
+
+    private async findInLibrary(id: string, title: string): Promise<[string, number] | undefined> {
+        for (const text of new Set([title, this.stripAccents(title)])) {
+            const hit = (await this.searchLibrary(text, "")).data?.find((item) =>
+                [item._id, item.real_id].some((value) => value && this.toSafeId(value) === id),
+            );
+            if (hit?.real_id) return [hit.real_id, hit._erotico === "si" ? 1 : 0];
+        }
+        return undefined;
+    }
+
     async getDiscoverSectionItems(
         section: DiscoverSection,
         _metadata: Metadata | undefined,
@@ -525,22 +647,16 @@ export class ManhwaWebExtension implements ManhwaWebImplementation {
         }
 
         const data = await this.fetchJson<NuevosResponse>(`${API_URL}/manhwa/nuevos`);
+        const showNsfw = getShowNsfw();
+        let list: ListItem[] | undefined;
+        if (section.id === "new_works") list = data.utimos_mangas_creados;
+        // El sitio separa ahora las obras +18 en utimos_mangas_creados_18.
+        else if (section.id === "new_works_18") list = showNsfw ? data.utimos_mangas_creados_18 : [];
+        else if (section.id === "popular") list = await this.resolvePopular(data.top?.manhwas_esp ?? []);
 
-        if (section.id === "new_works" || section.id === "new_works_18") {
-            // Únicas secciones de /nuevos cuyos items traen _erotico → filtrables.
-            // El sitio separa ahora las obras +18 en utimos_mangas_creados_18.
-            const showNsfw = getShowNsfw();
-            const list =
-                section.id === "new_works" ? data.utimos_mangas_creados : showNsfw ? data.utimos_mangas_creados_18 : [];
-            items = (list ?? [])
-                .filter((item) => showNsfw || item._erotico !== "si")
-                .map((item) => this.discoverItemFromItem(item, this.getIdFromItem(item), featured));
-        } else if (section.id === "popular") {
-            items = (data.top?.manhwas_esp ?? []).map((item) =>
-                this.discoverItemFromItem(item, this.getIdFromItem(item), featured),
-            );
-        }
-
+        items = (list ?? [])
+            .filter((item) => showNsfw || item._erotico !== "si")
+            .map((item) => this.discoverItemFromItem(item, this.getIdFromItem(item), featured));
         return { items, metadata: undefined };
     }
 

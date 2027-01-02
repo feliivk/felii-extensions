@@ -39,6 +39,11 @@ const HOSTS = new HostPolicy(["asurascans.com"]);
 const SERIES_CACHE_TTL = 60_000;
 const SERIES_CACHE_MAX = 30;
 const COOKIE_STATE_KEY = "cookie_store_cookies";
+// El sitio termina todos los slugs en un sufijo que cambia cada pocos días ("overgeared-c987e2a8"). Los
+// anteriores siguen abriendo, pero la app tomaría la serie por otra distinta de la guardada. Aquí se
+// recuerda { slug sin sufijo: último id con el que se abrió } y los listados devuelven ese id.
+const SERIES_STATE_KEY = "asurascans.seriesIds";
+const SLUG_SUFFIX = /-[0-9a-f]{8}$/;
 
 interface AsuraMetadata {
     page?: number;
@@ -165,9 +170,29 @@ export class AsuraScansExtension implements AsuraScansImplementation {
         if (cached && cached.expiry > now) return cached.data;
 
         const data = await this.fetchText(`${WEB_URL}/comics/${mangaId}`);
+        // Un aviso de mantenimiento también responde 200: saldría como una serie sin capítulos
+        if (!data.includes('og:title" content="')) {
+            throw new Error("Asura Scans did not return the series page as expected, try again later.");
+        }
+        this.rememberSeries(mangaId);
         if (this.seriesCache.size >= SERIES_CACHE_MAX) this.seriesCache.clear();
         this.seriesCache.set(mangaId, { data, expiry: now + SERIES_CACHE_TTL });
         return data;
+    }
+
+    private knownSeries(): Record<string, string> {
+        try {
+            return JSON.parse(String(Application.getState(SERIES_STATE_KEY) ?? "{}")) ?? {};
+        } catch {
+            return {};
+        }
+    }
+
+    private rememberSeries(mangaId: string): void {
+        const slug = mangaId.replace(SLUG_SUFFIX, "");
+        const known = this.knownSeries();
+        if (slug === mangaId || known[slug] === mangaId) return;
+        Application.setState(JSON.stringify({ ...known, [slug]: mangaId }), SERIES_STATE_KEY);
     }
 
     // ---- utils ----
@@ -221,6 +246,7 @@ export class AsuraScansExtension implements AsuraScansImplementation {
     private parseBrowseCards(data: string): { mangaId: string; title: string; imageUrl: string }[] {
         const out: { mangaId: string; title: string; imageUrl: string }[] = [];
         const seen = new Set<string>();
+        const known = this.knownSeries();
 
         // Delimitar por public_url y buscar título/cover hacia atrás dentro de la card
         const urlRe = /"public_url":\[0,"\/comics\/([^"]+)"\]/g;
@@ -240,7 +266,8 @@ export class AsuraScansExtension implements AsuraScansImplementation {
             // Sin slug la card no identifica a ninguna serie: se descarta
             const slug = m[1];
             if (!slug) continue;
-            const mangaId = this.toSafeId(slug);
+            const listedId = this.toSafeId(slug);
+            const mangaId = known[listedId.replace(SLUG_SUFFIX, "")] ?? listedId;
             if (!mangaId || !title || seen.has(mangaId)) continue;
             seen.add(mangaId);
             out.push({ mangaId, title, imageUrl: cover });

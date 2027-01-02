@@ -22,7 +22,7 @@ import {
     Tag,
     TagSection,
 } from "@paperback/types";
-import { fallbackCover, HostPolicy, HttpStatusError, isOk } from "../shared/net";
+import { encodeUrl, fallbackCover, HostPolicy, HttpStatusError, isOk } from "../shared/net";
 
 // URLs base — frontend Nuxt con su API en el mismo origen.
 // Nov 2026: panel.olympusxyz.com dejó de existir (NXDOMAIN); los capítulos
@@ -36,6 +36,7 @@ const HOSTS = new HostPolicy(["olympusxyz.com", "imolbl1.site"]);
 
 // Caché del catálogo completo (/api/series/list, ~850 items) para búsqueda client-side
 const LIST_CACHE_TTL = 300_000; // 5 min
+const SEARCH_PAGE_SIZE = 100;
 // Tope de páginas de capítulos (40/página → 2000 capítulos)
 const MAX_CHAPTER_PAGES = 50;
 
@@ -222,15 +223,16 @@ export class OlympusExtension implements OlympusImplementation {
     }
 
     // GET a una ruta que lleva el slug de la serie. Si da 404 se busca el slug vigente y se
-    // reintenta una vez; `gone` es el mensaje cuando tampoco así existe.
+    // reintenta, hasta dos veces: el primero puede salir de un catálogo en caché anterior al
+    // último cambio. `gone` es el mensaje cuando tampoco así existe.
     private async fetchSeries<T = any>(mangaId: string, url: (slug: string) => string, gone: string): Promise<T> {
         let slug = this.currentSlug(mangaId);
-        for (let relocated = false; ; relocated = true) {
+        for (let moves = 0; ; moves++) {
             try {
                 return await this.fetchJson<T>(url(slug));
             } catch (error) {
                 if (!(error instanceof HttpStatusError) || error.status !== 404) throw error;
-                const moved = relocated ? undefined : await this.relocate(mangaId, slug);
+                const moved = moves < 2 ? await this.relocate(mangaId, slug) : undefined;
                 if (!moved) throw new Error(gone);
                 slug = moved;
             }
@@ -345,13 +347,9 @@ export class OlympusExtension implements OlympusImplementation {
         const url = (slug: string) => `${API_URL}/capitulo/${slug}/${path}`;
         const json = await this.fetchSeries<any>(mangaId, url, CHAPTER_GONE);
         const raw: string[] = json?.chapter?.pages ?? json?.data?.chapter?.pages ?? [];
-        // Los nombres de archivo traen espacios y acentos → encodeURI;
-        // solo se aceptan URLs https tal cual las sirve la API
-        const pages = raw
-            .filter((p) => typeof p === "string" && p.startsWith("https://"))
-            // Algunas URLs ya vienen codificadas ("012%20(1).webp"): se deshace el "%25" que
-            // encodeURI pone sobre un %XX existente, o quedaría %2520 y el CDN daría 404.
-            .map((p) => encodeURI(p).replace(/%25([0-9A-F]{2})/gi, "%$1"));
+        // Solo se aceptan URLs https. Los nombres de archivo traen espacios y acentos, unas veces
+        // ya codificados y otras no.
+        const pages = raw.filter((p) => typeof p === "string" && p.startsWith("https://")).map(encodeUrl);
         if (pages.length === 0) {
             throw new Error("No se encontraron páginas en este capítulo (puede que el sitio haya cambiado)");
         }
@@ -361,18 +359,29 @@ export class OlympusExtension implements OlympusImplementation {
 
     // ---- search (client-side sobre el catálogo completo) ----
 
+    // Solo letras y cifras: "Pick me up Gacha" tiene que encontrar "Pick me up, Gacha Infinito",
+    // y un espacio al final (lo deja el teclado al autocompletar) no cuenta.
+    private searchKey(text: string): string {
+        return this.normalize(text)
+            .replace(/[^\p{L}\p{N}]+/gu, " ")
+            .trim();
+    }
+
     async getSearchResults(
         query: SearchQuery<Metadata>,
-        _metadata: Metadata | undefined,
+        metadata: Metadata | undefined,
     ): Promise<PagedResults<SearchResultItem>> {
-        const term = this.normalize(query.title ?? "");
+        const page = (metadata as OlympusMetadata | undefined)?.page ?? 0;
+        const term = this.searchKey(query.title ?? "");
+        // Solo signos ("!!!"): no es una búsqueda vacía, que devuelve el catálogo entero
+        if (!term && query.title?.trim()) return { items: [], metadata: undefined };
         const list = await this.getFullList();
 
         const items: SearchResultItem[] = [];
         const seen = new Set<string>();
         for (const s of list) {
             if (s?.type !== "comic") continue; // las novelas no son leíbles como imágenes
-            if (term && !this.normalize(s?.name ?? "").includes(term)) continue;
+            if (term && !this.searchKey(s?.name ?? "").includes(term)) continue;
             const mangaId = this.mangaIdOf(s);
             if (!mangaId || seen.has(mangaId)) continue;
             seen.add(mangaId);
@@ -384,10 +393,11 @@ export class OlympusExtension implements OlympusImplementation {
                 // y difumina la portada con una "U"; se declara siempre.
                 contentRating: ContentRating.MATURE,
             });
-            if (items.length >= 100) break;
         }
 
-        return { items, metadata: undefined };
+        const start = page * SEARCH_PAGE_SIZE;
+        const end = start + SEARCH_PAGE_SIZE;
+        return { items: items.slice(start, end), metadata: end < items.length ? { page: page + 1 } : undefined };
     }
 
     // ---- discover ----
